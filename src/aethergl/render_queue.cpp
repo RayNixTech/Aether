@@ -57,8 +57,10 @@ void RenderQueue::execute(Renderer& renderer,const Camera& camera,
     const PipelineState baseState=renderer.pipeline;
     if(baseState.scissorTest&&(baseState.scissor.width<=0||baseState.scissor.height<=0))
         throw std::invalid_argument("scissor dimensions must be positive when enabled");
+    const Mat4 view=camera.view();
+    const Mat4 projection=camera.projection();
     auto draw=[&](Renderer& target,const DrawCommand& command) {
-        target.drawMesh(*command.mesh,command.model,camera.view(),camera.projection(),
+        target.drawMesh(*command.mesh,command.model,view,projection,
                         command.material.get(),lights,0.2f,fog,camera.position,
                         command.wireframe,command.wireColor,spotLights,directionalLights,
                         command.shader.get());

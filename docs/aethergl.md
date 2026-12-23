@@ -78,6 +78,21 @@ The asset helpers load Wavefront OBJ meshes, MTL material libraries, and texture
 
 Targets created by `RenderDevice` can be looked up by name, resized, or destroyed. `device.shutdown()` invalidates renderers tied to that device. Keep the device alive while using such renderers and finish rendering before shutting it down.
 
+## Performance basics
+
+AetherGL is a CPU renderer, so scene complexity and framebuffer size directly affect frame time. The current implementation already avoids several common costs:
+
+- Each mesh's vertices are transformed once per draw instead of once for every triangle that uses them.
+- Triangles are clipped before rasterization, then only their screen-space bounding boxes are visited.
+- The depth test runs before texture sampling and lighting, so hidden fragments skip most shading work.
+- `RenderQueue` sorts opaque and transparent draws separately. Transparent draws are back-to-front and do not write depth.
+- A render queue can split large frames into horizontal framebuffer regions on worker threads. Small queues, small framebuffers, or shader callbacks without `threadSafe = true` render serially.
+- `ResourceManager` lets multiple nodes share cached mesh and texture objects instead of loading copies.
+
+`RenderQueue` now calculates the camera view and projection matrices once per queue execution and reuses them for each draw. For applications, reuse meshes, textures, materials, and a queue's reserved capacity where practical; avoid rebuilding assets every frame. Start with a smaller render target or lower `Window::setRenderScale` if fill rate is the bottleneck. Use `RenderDebug::statistics` and `aether_benchmark_demo` to compare draw counts, rasterized fragments, depth rejects, worker counts, and frame rate on the target machine. Worker threads have startup/synchronization cost, so more workers are not always faster.
+
+There is no GPU acceleration: very large scenes, expensive per-fragment shaders, normal maps, many lights, and full-screen post-processing can still be costly. The current queue creates worker threads for qualifying flushes, and triangle clipping/rasterization uses temporary per-triangle data; a persistent worker pool and lower-allocation rasterizer are reasonable future optimization targets.
+
 ## UI input and scaling
 
 Create one `UIContext` for a renderer. Call `beginFrame(mousePosition, leftMouseDown)` once each frame before controls. `button` returns true on activation; `checkbox` updates its referenced `bool`; `slider` updates its referenced value and returns whether it changed. Panels, labels, and progress bars are display-only.
