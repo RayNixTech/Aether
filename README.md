@@ -52,21 +52,11 @@ Native window creation is currently Windows-only. The software renderer itself w
 
 No third-party graphics, physics, or DSP framework is required.
 
-## Build
+## Headers
 
-Configure and build the library and examples with CMake:
+Use the umbrella header `<aether/aether.hpp>` or include a module directly: `<aethergl/aethergl.hpp>`, `<aetherfl/physics.hpp>`, or `<aetheral/audio.hpp>`.
 
-```sh
-cmake -S . -B build
-cmake --build build --config Release
-```
-
-Examples are enabled by default. To build only the library:
-
-```sh
-cmake -S . -B build -DAETHER_BUILD_EXAMPLES=OFF
-cmake --build build --config Release
-```
+For the full project, visit the [Aether GitHub repository](https://github.com/RayNixTech/Aether).
 
 ## Included examples
 
@@ -79,6 +69,15 @@ cmake --build build --config Release
 | `aether_window_demo` | Resizable native window, 3D scene, responsive UI, and fullscreen controls. |
 
 The windowed examples need the Windows native window backend. The offscreen demo does not open a window.
+
+## Module documentation
+
+Each module guide explains its public API, typical workflow, and practical constraints:
+
+- [AetherGL: graphics and UI](docs/aethergl.md)
+- [AetherAL: audio](docs/aetheral.md)
+- [AetherFL: physics and fluids](docs/aetherfl.md)
+- [Shared math and installation](docs/math-and-installation.md)
 
 ## Repository layout
 
@@ -94,4 +93,6 @@ docs/assets/    Project logo
 
 ## Project status
 
-The CMake project version is **1.0.0**. Native window presentation currently targets Windows; live audio targets Windows through WinMM and Linux through ALSA. The repository does not currently include a `LICENSE` file, so check with the project owner before redistributing it.
+The CMake project version is **1.0.0**. Native window presentation currently targets Windows; live audio targets Windows through WinMM and Linux through ALSA when ALSA development files are available. The project is distributed under the Mozilla Public License 2.0; see [LICENSE](LICENSE).
+
+Source repository: [github.com/RayNixTech/Aether](https://github.com/RayNixTech/Aether).

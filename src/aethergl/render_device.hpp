@@ -1,0 +1,50 @@
+#pragma once
+
+#include "debug.hpp"
+#include "renderer.hpp"
+#include "resource_manager.hpp"
+#include "shader.hpp"
+
+#include <atomic>
+#include <memory>
+#include <string>
+#include <unordered_map>
+
+namespace aethergl {
+
+struct DeviceToken { std::atomic<bool> active{true}; };
+
+struct RenderTarget {
+    std::string name;
+    std::shared_ptr<Framebuffer> framebuffer;
+    void resize(int width,int height){framebuffer->resize(width,height);}
+    void validate() const{framebuffer->validate();}
+};
+
+class RenderDevice {
+public:
+    RenderDevice();
+    ~RenderDevice();
+    RenderDevice(const RenderDevice&)=delete;
+    RenderDevice& operator=(const RenderDevice&)=delete;
+
+    bool active() const;
+    void shutdown();
+    std::shared_ptr<RenderTarget> createTarget(std::string name,int width,int height);
+    std::shared_ptr<RenderTarget> target(const std::string& name) const;
+    bool destroyTarget(const std::string& name);
+    Renderer createRenderer(const std::string& targetName);
+
+    ResourceManager& resources() { return resourceManager; }
+    ShaderSystem& shaders() { return shaderSystem; }
+    std::shared_ptr<RenderDebug> debug() const { return diagnostics; }
+
+private:
+    std::shared_ptr<DeviceToken> token;
+    std::shared_ptr<RenderDebug> diagnostics;
+    ResourceManager resourceManager;
+    ShaderSystem shaderSystem;
+    std::unordered_map<std::string,std::shared_ptr<RenderTarget>> targets;
+};
+
+} // namespace aethergl

@@ -1,0 +1,9 @@
+@PACKAGE_INIT@
+
+if(@AETHER_CONFIG_NEEDS_ALSA@)
+    include(CMakeFindDependencyMacro)
+    find_dependency(ALSA)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/AetherTargets.cmake")
+check_required_components(Aether)
