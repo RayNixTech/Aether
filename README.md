@@ -94,4 +94,4 @@ docs/assets/    Project logo
 
 ## Project status
 
-The CMake project version is **0.2.0**. Native window presentation currently targets Windows; live audio targets Windows through WinMM and Linux through ALSA. The repository does not currently include a `LICENSE` file, so check with the project owner before redistributing it.
+The CMake project version is **1.0.0**. Native window presentation currently targets Windows; live audio targets Windows through WinMM and Linux through ALSA. The repository does not currently include a `LICENSE` file, so check with the project owner before redistributing it.
