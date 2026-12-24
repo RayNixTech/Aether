@@ -58,18 +58,6 @@ Use the umbrella header `<aether/aether.hpp>` or include a module directly: `<ae
 
 For the full project, visit the [Aether GitHub repository](https://github.com/RayNixTech/Aether).
 
-## Included examples
-
-| Program | Contents |
-| --- | --- |
-| `aether_demo` | Offscreen 3D rendering, a short physics simulation, and WAV generation. |
-| `aether_2d_demo` | 2D drawing, animation, and interactive controls. |
-| `aether_3d_demo` | 3D materials, lighting, wireframe rendering, and ambient occlusion. |
-| `aether_benchmark_demo` | Adjustable rendering load, worker count, and diagnostics. |
-| `aether_window_demo` | Resizable native window, 3D scene, responsive UI, and fullscreen controls. |
-
-The windowed examples need the Windows native window backend. The offscreen demo does not open a window.
-
 ## Module documentation
 
 Each module guide explains its public API, typical workflow, and practical constraints:
