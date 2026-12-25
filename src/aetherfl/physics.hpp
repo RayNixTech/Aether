@@ -7,6 +7,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <functional>
+#include <optional>
 #include <new>
 #include <stdexcept>
 #include <type_traits>
@@ -113,6 +115,8 @@ struct Body2D {
     void wake(){if(!fixed){sleeping=false;sleepTimer=0;}}
     void applyForce(aether::Vec2 value){wake();force+=value;}
     void applyTorque(float value){wake();torque+=value;}
+    void applyImpulse(aether::Vec2 value);
+    void applyAngularImpulse(float value);
 };
 
 struct Body3D {
@@ -127,7 +131,15 @@ struct Body3D {
     void wake(){if(!fixed){sleeping=false;sleepTimer=0;}}
     void applyForce(aether::Vec3 value){wake();force+=value;}
     void applyTorque(aether::Vec3 value){wake();torque+=value;}
+    void applyImpulse(aether::Vec3 value);
+    void applyAngularImpulse(aether::Vec3 value);
 };
+
+enum class CollisionPhase { Enter, Stay, Exit };
+struct RaycastHit2D { Body2D* body=nullptr;float distance=0; aether::Vec2 point{},normal{}; };
+struct RaycastHit3D { Body3D* body=nullptr;float distance=0; aether::Vec3 point{},normal{}; };
+struct CollisionEvent2D { CollisionPhase phase=CollisionPhase::Enter;Body2D* a=nullptr;Body2D* b=nullptr;aether::Vec2 point{},normal{};float penetration=0; };
+struct CollisionEvent3D { CollisionPhase phase=CollisionPhase::Enter;Body3D* a=nullptr;Body3D* b=nullptr;aether::Vec3 point{},normal{};float penetration=0; };
 
 struct Spring2D {
     Body2D& a; Body2D& b; float restLength, stiffness=20, damping=1;
@@ -163,6 +175,8 @@ public:
     std::vector<Body2D*> bodies;
     std::vector<Spring2D*> springs;
     std::vector<DistanceJoint2D*> joints;
+    std::vector<CollisionEvent2D> collisionEvents;
+    std::function<void(const CollisionEvent2D&)> collisionCallback;
     Body2D& add(Body2D& body);
     Spring2D& addSpring(Spring2D& spring);
     DistanceJoint2D& addJoint(DistanceJoint2D& joint);
@@ -172,6 +186,11 @@ public:
     void reserve(std::size_t bodyCount,std::size_t springCount=0,std::size_t jointCount=0){bodies.reserve(bodyCount);springs.reserve(springCount);joints.reserve(jointCount);broadphase_.reserve(bodyCount);springForceCache_.reserve(springCount);accelerationCache_.reserve(bodyCount);collisionTouched_.reserve(bodyCount);springAdjacency_.reserve(bodyCount);}
     void step(float deltaTime,int substeps=1);
     int advance(float frameDelta);
+    std::optional<RaycastHit2D> raycast(aether::Vec2 origin,aether::Vec2 direction,float maxDistance,
+                                        const Body2D* ignore=nullptr) const;
+    std::vector<RaycastHit2D> raycastAll(aether::Vec2 origin,aether::Vec2 direction,float maxDistance,
+                                         const Body2D* ignore=nullptr) const;
+    std::vector<Body2D*> overlapCircle(aether::Vec2 center,float radius,const Body2D* ignore=nullptr) const;
     void resetAccumulator(){accumulator_=0;}
     float interpolationAlpha()const{return fixedTimeStep>0?static_cast<float>(accumulator_/fixedTimeStep):0;}
 private:
@@ -183,6 +202,7 @@ private:
     std::vector<std::uint8_t> collisionTouched_;
     double accumulator_=0;
     bool springTopologyDirty_=true;
+    std::vector<CollisionEvent2D> previousContacts_;
     void rebuildSpringAdjacency();
     static void resolve(Body2D& a,Body2D& b);
 };
@@ -200,6 +220,8 @@ public:
     std::vector<Body3D*> bodies;
     std::vector<Spring3D*> springs;
     std::vector<DistanceJoint3D*> joints;
+    std::vector<CollisionEvent3D> collisionEvents;
+    std::function<void(const CollisionEvent3D&)> collisionCallback;
     Body3D& add(Body3D& body);
     Spring3D& addSpring(Spring3D& spring);
     DistanceJoint3D& addJoint(DistanceJoint3D& joint);
@@ -209,6 +231,11 @@ public:
     void reserve(std::size_t bodyCount,std::size_t springCount=0,std::size_t jointCount=0){bodies.reserve(bodyCount);springs.reserve(springCount);joints.reserve(jointCount);broadphase_.reserve(bodyCount);springForceCache_.reserve(springCount);accelerationCache_.reserve(bodyCount);collisionTouched_.reserve(bodyCount);springAdjacency_.reserve(bodyCount);}
     void step(float deltaTime,int substeps=1);
     int advance(float frameDelta);
+    std::optional<RaycastHit3D> raycast(aether::Vec3 origin,aether::Vec3 direction,float maxDistance,
+                                        const Body3D* ignore=nullptr) const;
+    std::vector<RaycastHit3D> raycastAll(aether::Vec3 origin,aether::Vec3 direction,float maxDistance,
+                                         const Body3D* ignore=nullptr) const;
+    std::vector<Body3D*> overlapSphere(aether::Vec3 center,float radius,const Body3D* ignore=nullptr) const;
     void resetAccumulator(){accumulator_=0;}
     float interpolationAlpha()const{return fixedTimeStep>0?static_cast<float>(accumulator_/fixedTimeStep):0;}
 private:
@@ -220,6 +247,7 @@ private:
     std::vector<std::uint8_t> collisionTouched_;
     double accumulator_=0;
     bool springTopologyDirty_=true;
+    std::vector<CollisionEvent3D> previousContacts_;
     void rebuildSpringAdjacency();
     static void resolve(Body3D& a,Body3D& b);
 };

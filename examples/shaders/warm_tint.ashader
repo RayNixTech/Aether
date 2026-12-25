@@ -1,0 +1,6 @@
+AETHER_SHADER 1
+name "warm_tint"
+uniform tint vec4 1.0 0.78 0.56 1.0
+vertex default
+fragment base_color
+fragment multiply tint

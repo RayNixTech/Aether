@@ -38,7 +38,7 @@ int main() {
     sun.color={1.0f,0.88f,0.7f};
     std::vector<PointLight> pointLights{{{2.8f,2.1f,2.5f},{0.3f,0.55f,1.0f},3.0f,8.0f}};
     UIContext ui(renderer);
-    bool rotate=true,wireframe=false,ao=true,backfaceCull=false;
+    bool rotate=true,wireframe=false,ao=true,backfaceCull=true;
     float roughness=hero->material->roughness,metallic=hero->material->metallic;
     auto previous=std::chrono::steady_clock::now();float fps=60;
     while(window.poll()) {

@@ -8,6 +8,7 @@ int main() {
     RenderDevice device;
     auto mainTarget=device.createTarget("main",640,360);
     Renderer renderer=device.createRenderer("main");
+    renderer.pipeline.cullMode=CullMode::Back;
     Camera camera;
     camera.position={0,0,4};
     camera.target={0,0,0};

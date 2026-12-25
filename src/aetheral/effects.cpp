@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -21,6 +22,89 @@ AudioBuffer mix(const std::vector<AudioBuffer>& signals){if(signals.empty())retu
     for(const auto& signal:signals){signal.validate();if(signal.channels!=1&&channels!=1&&signal.channels!=channels)throw std::invalid_argument("mixed signals must be mono or share channel count");channels=std::max(channels,signal.channels);AudioBuffer input=signal.sampleRate==rate?signal:resample(signal,rate);frames=std::max(frames,input.frames());converted.push_back(std::move(input));}
     AudioBuffer out{rate,channels,std::vector<float>(frames*channels)};for(const auto& b:converted)for(std::size_t f=0;f<b.frames();++f)for(int c=0;c<channels;++c)out.at(f,c)+=b.at(f,b.channels==1?0:c);
     for(auto& x:out.samples)x=aether::clamp(x,-1,1);return out;}
+AudioBuffer concatenate(const std::vector<AudioBuffer>& segments) {
+    if(segments.empty())return{};
+    const int rate=segments.front().sampleRate;
+    int channels=1;
+    std::size_t frames=0;
+    std::vector<AudioBuffer> converted;
+    converted.reserve(segments.size());
+    for(const auto& segment:segments) {
+        segment.validate();
+        if(segment.channels!=1&&channels!=1&&segment.channels!=channels)
+            throw std::invalid_argument("concatenated signals must be mono or share channel count");
+        channels=std::max(channels,segment.channels);
+        AudioBuffer input=segment.sampleRate==rate?segment:resample(segment,rate);
+        if(input.frames()>std::numeric_limits<std::size_t>::max()-frames)
+            throw std::length_error("concatenated audio is too large");
+        frames+=input.frames();
+        converted.push_back(std::move(input));
+    }
+    if(frames>std::numeric_limits<std::size_t>::max()/static_cast<std::size_t>(channels))
+        throw std::length_error("concatenated audio is too large");
+    AudioBuffer out{rate,channels,std::vector<float>(frames*static_cast<std::size_t>(channels))};
+    std::size_t destinationFrame=0;
+    for(const auto& segment:converted) {
+        for(std::size_t frame=0;frame<segment.frames();++frame)
+            for(int channel=0;channel<channels;++channel)
+                out.at(destinationFrame+frame,channel)=segment.at(frame,segment.channels==1?0:channel);
+        destinationFrame+=segment.frames();
+    }
+    return out;
+}
+AudioBuffer gain(const AudioBuffer& input,float amount) {
+    input.validate();
+    if(!std::isfinite(amount)||amount<0)throw std::invalid_argument("gain must be finite and non-negative");
+    AudioBuffer out=input;
+    for(float& sample:out.samples)sample=aether::clamp(sample*amount,-1,1);
+    return out;
+}
+AudioBuffer pan(const AudioBuffer& input,float amount) {
+    input.validate();
+    if(!std::isfinite(amount)||amount< -1||amount>1)throw std::invalid_argument("pan must be in [-1, 1]");
+    if(input.channels!=1&&input.channels!=2)throw std::invalid_argument("pan supports mono and stereo audio");
+    AudioBuffer out{input.sampleRate,2,std::vector<float>(input.frames()*2)};
+    if(input.channels==1) {
+        const float left=std::sqrt((1-amount)*0.5f),right=std::sqrt((1+amount)*0.5f);
+        for(std::size_t frame=0;frame<input.frames();++frame) {
+            const float sample=input.at(frame);
+            out.at(frame,0)=sample*left;
+            out.at(frame,1)=sample*right;
+        }
+    } else {
+        const float left=amount>0?1-amount:1;
+        const float right=amount<0?1+amount:1;
+        for(std::size_t frame=0;frame<input.frames();++frame) {
+            out.at(frame,0)=input.at(frame,0)*left;
+            out.at(frame,1)=input.at(frame,1)*right;
+        }
+    }
+    return out;
+}
+AudioBuffer trim(const AudioBuffer& input,float startSeconds,float durationSeconds) {
+    input.validate();
+    auto boundedFrameCount=[&](float seconds,std::size_t limit) {
+        validateDuration(seconds);
+        const double requested=static_cast<double>(seconds)*input.sampleRate;
+        if(requested>=static_cast<double>(limit))return limit;
+        return std::min(limit,static_cast<std::size_t>(std::llround(requested)));
+    };
+    const std::size_t first=boundedFrameCount(startSeconds,input.frames());
+    const std::size_t count=boundedFrameCount(durationSeconds,input.frames()-first);
+    const std::size_t begin=first*static_cast<std::size_t>(input.channels);
+    const std::size_t end=(first+count)*static_cast<std::size_t>(input.channels);
+    return {input.sampleRate,input.channels,
+            std::vector<float>(input.samples.begin()+static_cast<std::ptrdiff_t>(begin),
+                               input.samples.begin()+static_cast<std::ptrdiff_t>(end))};
+}
+AudioBuffer reverse(const AudioBuffer& input) {
+    input.validate();
+    AudioBuffer out=input;
+    for(std::size_t frame=0;frame<input.frames();++frame)
+        for(int channel=0;channel<input.channels;++channel)
+            out.at(frame,channel)=input.at(input.frames()-1-frame,channel);
+    return out;
+}
 AudioBuffer fade(const AudioBuffer& input,float fadeIn,float fadeOut,bool smooth){input.validate();validateDuration(fadeIn);validateDuration(fadeOut);AudioBuffer out=input;const auto inFrames=std::min(out.frames(),frameCount(fadeIn,out.sampleRate)),outFrames=std::min(out.frames(),frameCount(fadeOut,out.sampleRate));
     for(std::size_t f=0;f<out.frames();++f){float gain=1;if(inFrames&&f<inFrames)gain*=inFrames==1?0:static_cast<float>(f)/(inFrames-1);if(outFrames&&f>=out.frames()-outFrames)gain*=outFrames==1?0:static_cast<float>(out.frames()-1-f)/(outFrames-1);if(smooth)gain=gain*gain*(3-2*gain);for(int c=0;c<out.channels;++c)out.at(f,c)*=gain;}return out;}
 AudioBuffer normalize(const AudioBuffer& input,float peak){input.validate();peak=level(peak,"invalid peak");AudioBuffer out=input;float maximum=0;for(float x:out.samples)maximum=std::max(maximum,std::abs(x));if(maximum>1e-12f)for(auto& x:out.samples)x*=peak/maximum;return out;}

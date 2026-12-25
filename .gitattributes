@@ -1,0 +1,2 @@
+# GitHub Linguist has no Aether Shader entry yet; count .ashader with GLSL.
+*.ashader linguist-language=GLSL

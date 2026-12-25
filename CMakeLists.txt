@@ -1,27 +1,35 @@
 cmake_minimum_required(VERSION 3.20)
-project(Aether VERSION 1.0.0 LANGUAGES CXX)
+project(Aether VERSION 1.2.0 LANGUAGES CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
 option(AETHER_BUILD_EXAMPLES "Build the native C++ examples" ON)
+option(AETHER_BUILD_TESTS "Build the Aether test executable" OFF)
+option(AETHER_PORTABLE_RELEASE "Build Release binaries without host-specific CPU instruction flags" OFF)
 
 set(AETHER_SOURCES
-    src/aethergl/assets.cpp
-    src/aethergl/debug.cpp
-    src/aethergl/draw2d.cpp
-    src/aethergl/postprocess.cpp
-    src/aethergl/rasterizer.cpp
-    src/aethergl/render_device.cpp
-    src/aethergl/render_pipeline.cpp
-    src/aethergl/render_queue.cpp
-    src/aethergl/resource_manager.cpp
-    src/aethergl/resources.cpp
-    src/aethergl/scene.cpp
-    src/aethergl/shader.cpp
-    src/aethergl/ui.cpp
-    src/aethergl/window.cpp
+    src/aether/engine.cpp
+    src/aethergl/assets/assets.cpp
+    src/aethergl/assets/resource_manager.cpp
+    src/aethergl/core/debug.cpp
+    src/aethergl/input/input.cpp
+    src/aethergl/render/draw2d.cpp
+    src/aethergl/render/postprocess.cpp
+    src/aethergl/render/rasterizer.cpp
+    src/aethergl/render/render_device.cpp
+    src/aethergl/render/render_graph.cpp
+    src/aethergl/render/render_pipeline.cpp
+    src/aethergl/render/render_queue.cpp
+    src/aethergl/render/resources.cpp
+    src/aethergl/scene/scene.cpp
+    src/aethergl/scene/scene_serialization.cpp
+    src/aethergl/shader/shader.cpp
+    src/aethergl/ui/ui.cpp
+    src/aethergl/window/window.cpp
+    src/aethergl/window/window_x11.cpp
     src/aetheral/audio_backend.cpp
+    src/aetheral/audio_stream.cpp
     src/aetheral/effects.cpp
     src/aetheral/mixer.cpp
     src/aetheral/synthesis.cpp
@@ -32,14 +40,17 @@ set(AETHER_SOURCES
 )
 
 set(AETHER_HEADERS
+    src/aether/engine.hpp
     src/aether/aether.hpp
     src/aether/math.hpp
     src/aethergl/aethergl.hpp
     src/aethergl/assets.hpp
     src/aethergl/debug.hpp
+    src/aethergl/input.hpp
     src/aethergl/renderer.hpp
     src/aethergl/renderer_detail.hpp
     src/aethergl/render_device.hpp
+    src/aethergl/render_graph.hpp
     src/aethergl/render_pipeline.hpp
     src/aethergl/render_queue.hpp
     src/aethergl/resource_manager.hpp
@@ -48,6 +59,21 @@ set(AETHER_HEADERS
     src/aethergl/types.hpp
     src/aethergl/ui.hpp
     src/aethergl/window.hpp
+    src/aethergl/assets/assets.hpp
+    src/aethergl/assets/resource_manager.hpp
+    src/aethergl/core/debug.hpp
+    src/aethergl/core/types.hpp
+    src/aethergl/input/input.hpp
+    src/aethergl/render/renderer.hpp
+    src/aethergl/render/renderer_detail.hpp
+    src/aethergl/render/render_device.hpp
+    src/aethergl/render/render_graph.hpp
+    src/aethergl/render/render_pipeline.hpp
+    src/aethergl/render/render_queue.hpp
+    src/aethergl/scene/scene.hpp
+    src/aethergl/shader/shader.hpp
+    src/aethergl/ui/ui.hpp
+    src/aethergl/window/window.hpp
     src/aetherfl/physics.hpp
     src/aetherfl/physics_detail.hpp
     src/aetheral/audio.hpp
@@ -72,17 +98,52 @@ target_include_directories(aether PUBLIC
 )
 target_compile_features(aether PUBLIC cxx_std_20)
 
+if(CMAKE_DL_LIBS)
+    target_link_libraries(aether PRIVATE ${CMAKE_DL_LIBS})
+endif()
+
 if(MSVC)
     target_compile_options(aether PRIVATE /W4 /permissive- /EHsc)
+    target_compile_options(aether PRIVATE $<$<CONFIG:Release>:/O2>)
+    if(NOT AETHER_PORTABLE_RELEASE)
+        target_compile_options(aether PRIVATE $<$<CONFIG:Release>:/arch:AVX2>)
+    endif()
+    # CMake's automatic Windows symbol export scanner cannot inspect LTCG objects.
+    if(NOT BUILD_SHARED_LIBS)
+        set_property(TARGET aether PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+        target_link_options(aether INTERFACE $<$<CONFIG:Release>:/LTCG>)
+    endif()
 else()
     target_compile_options(aether PRIVATE -Wall -Wextra -Wpedantic)
+    target_compile_options(aether PRIVATE $<$<CONFIG:Release>:-O3>)
+    if(NOT AETHER_PORTABLE_RELEASE)
+        target_compile_options(aether PRIVATE $<$<CONFIG:Release>:-march=native>)
+    endif()
+    include(CheckIPOSupported)
+    check_ipo_supported(RESULT AETHER_IPO_SUPPORTED OUTPUT AETHER_IPO_ERROR LANGUAGES CXX)
+    if(AETHER_IPO_SUPPORTED)
+        set_property(TARGET aether PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+        target_link_options(aether INTERFACE $<$<CONFIG:Release>:-flto>)
+    else()
+        message(STATUS "Release LTO is unavailable: ${AETHER_IPO_ERROR}")
+    endif()
 endif()
 
 if(WIN32)
     target_link_libraries(aether PUBLIC user32 gdi32 winmm ole32 windowscodecs)
 endif()
 
+function(aether_add_plugin target_name)
+    add_library(${target_name} MODULE ${ARGN})
+    target_link_libraries(${target_name} PRIVATE Aether::Aether)
+    set_target_properties(${target_name} PROPERTIES PREFIX "")
+    set_property(TARGET ${target_name} PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
+endfunction()
+
 set(AETHER_CONFIG_NEEDS_ALSA FALSE)
+set(AETHER_CONFIG_NEEDS_X11 FALSE)
+set(AETHER_CONFIG_NEEDS_PNG FALSE)
+set(AETHER_CONFIG_NEEDS_JPEG FALSE)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_package(ALSA QUIET)
     if(ALSA_FOUND)
@@ -93,15 +154,56 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             target_link_libraries(aether PRIVATE ${ALSA_LIBRARIES})
         endif()
         target_compile_definitions(aether PRIVATE AETHERAL_HAS_ALSA=1)
-        set(AETHER_CONFIG_NEEDS_ALSA TRUE)
+        if(NOT BUILD_SHARED_LIBS)
+            set(AETHER_CONFIG_NEEDS_ALSA TRUE)
+        endif()
     else()
         message(STATUS "ALSA development files were not found; offline audio remains available, native playback will be disabled")
+    endif()
+
+    find_package(X11 QUIET)
+    if(X11_FOUND)
+        target_include_directories(aether PRIVATE ${X11_INCLUDE_DIR})
+        target_link_libraries(aether PRIVATE X11::X11)
+        target_compile_definitions(aether PRIVATE AETHERGL_HAS_X11=1)
+        if(NOT BUILD_SHARED_LIBS)
+            set(AETHER_CONFIG_NEEDS_X11 TRUE)
+        endif()
+    else()
+        message(STATUS "X11 development files were not found; Linux native windows will be disabled")
+    endif()
+
+    find_package(PNG QUIET)
+    if(PNG_FOUND)
+        target_link_libraries(aether PRIVATE PNG::PNG)
+        target_compile_definitions(aether PRIVATE AETHERGL_HAS_PNG=1)
+        if(NOT BUILD_SHARED_LIBS)
+            set(AETHER_CONFIG_NEEDS_PNG TRUE)
+        endif()
+    else()
+        message(STATUS "libpng development files were not found; Linux PNG loading will be disabled")
+    endif()
+
+    find_package(JPEG QUIET)
+    if(JPEG_FOUND)
+        target_link_libraries(aether PRIVATE JPEG::JPEG)
+        target_compile_definitions(aether PRIVATE AETHERGL_HAS_JPEG=1)
+        if(NOT BUILD_SHARED_LIBS)
+            set(AETHER_CONFIG_NEEDS_JPEG TRUE)
+        endif()
+    else()
+        message(STATUS "libjpeg development files were not found; Linux JPEG loading will be disabled")
     endif()
 endif()
 
 if(AETHER_BUILD_EXAMPLES)
     add_executable(aether_demo examples/aether_demo.cpp)
     target_link_libraries(aether_demo PRIVATE Aether::Aether)
+
+    add_executable(aether_engine_demo examples/aether_engine_demo.cpp)
+    target_link_libraries(aether_engine_demo PRIVATE Aether::Aether)
+
+    aether_add_plugin(aether_clock_plugin examples/aether_clock_plugin.cpp)
 
     add_executable(aether_2d_demo examples/aether_2d_demo.cpp)
     target_link_libraries(aether_2d_demo PRIVATE Aether::Aether)
@@ -114,6 +216,13 @@ if(AETHER_BUILD_EXAMPLES)
 
     add_executable(aether_window_demo examples/window_demo.cpp)
     target_link_libraries(aether_window_demo PRIVATE Aether::Aether)
+endif()
+
+if(AETHER_BUILD_TESTS)
+    enable_testing()
+    add_executable(aether_core_tests tests/core_tests.cpp)
+    target_link_libraries(aether_core_tests PRIVATE Aether::Aether)
+    add_test(NAME aether_core_tests COMMAND aether_core_tests)
 endif()
 
 install(TARGETS aether
@@ -131,6 +240,7 @@ install(DIRECTORY src/
     PATTERN "*_detail.hpp" EXCLUDE
     PATTERN "audio_backend.hpp" EXCLUDE
     PATTERN "dsp_detail.hpp" EXCLUDE
+    PATTERN "__pycache__" EXCLUDE
 )
 
 install(EXPORT AetherTargets

@@ -33,9 +33,31 @@ Worlds hold non-owning pointers to bodies, springs, and joints. Keep each object
 
 `applyForce` and `applyTorque` accumulate input until the next simulation step and wake a sleeping dynamic body. Set `fixed` for an immovable body. A world has configurable gravity and an optional horizontal floor (`hasFloor`, `floorY`, and `floorFriction`). Body-body collision candidates are filtered with a spatial hash; bodies use radii, not arbitrary collider shapes.
 
+Use impulses for one-time changes such as a jump or hit. `applyImpulse` changes linear velocity immediately by impulse divided by mass at the body's center; `applyAngularImpulse` changes angular velocity using the body's current inertia. Fixed bodies ignore impulses. `World2D::overlapCircle` and `World3D::overlapSphere` return all bodies intersecting a query circle or sphere, including each body's radius. These queries preserve world insertion order and accept an optional body to ignore.
+
+```cpp
+ball.applyImpulse({0.0f, 4.0f});
+if (auto nearby = world.overlapCircle({ball.position.x, ball.position.y}, 1.0f); !nearby.empty()) {
+    std::cout << "nearby bodies: " << nearby.size() << '\n';
+}
+```
+
 ## Simulation timing
 
 `step(deltaTime, substeps)` advances the simulation by the supplied interval, split into the requested number of substeps. Use a fixed `deltaTime` for stable behavior. `advance(frameDelta)` accumulates frame time and calls fixed-size steps using `fixedTimeStep`, while limiting large frame deltas with `maxFrameDelta` and catch-up work with `maxCatchUpSteps`. It returns the number of fixed steps performed.
+
+Both worlds support `raycast` for the nearest body and `raycastAll` for all hits ordered by distance. Directions are normalized internally, and `maxDistance` is measured in world units. A ray starting inside a circle or sphere reports the exit surface. The optional `ignore` body is skipped. Queries use the worlds' current body positions and their circle/sphere radii.
+
+After each `step`, `collisionEvents` contains body-to-body contacts with `Enter`, `Stay`, or `Exit` phase, contact point, normal (from `a` toward `b`), and penetration. Assign `collisionCallback` to receive the same events after simulation. Events do not include the world floor, which has no body object.
+
+```cpp
+if (auto hit = world.raycast({0, 3}, {0, -1}, 10.0f)) {
+    std::cout << "hit at distance " << hit->distance << '\n';
+}
+world.collisionCallback = [](const CollisionEvent2D& event) {
+    if (event.phase == CollisionPhase::Enter) playImpact();
+};
+```
 
 ```cpp
 // Once per rendered frame:

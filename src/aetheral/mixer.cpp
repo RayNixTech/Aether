@@ -34,6 +34,11 @@ float dopplerRatio(aether::Vec3 source,aether::Vec3 sourceVelocity,const AudioLi
     return aether::clamp((speed+aether::dot(listener.velocity,direction))/std::max(1.0f,speed+aether::dot(sourceVelocity,direction)),0.5f,2.0f);
 }
 
+void validateOutputOptions(const AudioOutputOptions& options) {
+    if(options.bufferFrames<32||options.bufferFrames>65536||options.latencyMs<1||options.latencyMs>2000)
+        throw std::invalid_argument("invalid audio output buffer or latency setting");
+}
+
 template<std::size_t Capacity>
 class SpscCommandQueue {
     static_assert(Capacity>1);
@@ -88,6 +93,7 @@ struct MixerControl {
 struct Voice::State {
     std::weak_ptr<MixerControl> control;
     AudioBuffer buffer;
+    std::shared_ptr<const StreamingSound> stream;
     std::uint64_t id=0;
     std::atomic<bool> active{true},paused{false},finished{false};
 };
@@ -98,11 +104,12 @@ struct Playback::Impl {
     std::atomic<bool> active{true},finished{false};
     std::thread thread;
 
-    explicit Impl(const AudioBuffer& input,float volume) {
+    explicit Impl(const AudioBuffer& input,float volume,const AudioOutputOptions& output) {
         input.validate();volume=level(volume,"volume must be finite");
         const AudioBuffer data=stereoForOutput(input);
         pcm.reserve(data.samples.size());for(float sample:data.samples)pcm.push_back(toPcm16(sample*volume));
-        backend=detail::createAudioOutputBackend();backend->open(data.sampleRate,data.channels);
+        validateOutputOptions(output);
+        backend=detail::createAudioOutputBackend();backend->open(data.sampleRate,data.channels,output);
         if(data.frames()==0){active=false;finished=true;return;}
         try {thread=std::thread([this,frames=data.frames()]{try{backend->write(pcm.data(),frames);backend->drain();}catch(...){ }active=false;finished=true;});}
         catch(...){backend->close();throw;}
@@ -113,7 +120,7 @@ struct Playback::Impl {
 };
 
 Playback::Playback()=default;
-Playback::Playback(const AudioBuffer& data,float volume):impl(std::make_unique<Impl>(data,volume)){}
+Playback::Playback(const AudioBuffer& data,float volume,AudioOutputOptions output):impl(std::make_unique<Impl>(data,volume,output)){}
 Playback::~Playback()=default;
 Playback::Playback(Playback&&)noexcept=default;
 Playback& Playback::operator=(Playback&&)noexcept=default;
@@ -143,6 +150,7 @@ struct Mixer::Impl {
 
     int rate;
     std::size_t maxVoices;
+    AudioOutputOptions outputOptions;
     std::shared_ptr<MixerControl> control=std::make_shared<MixerControl>();
     std::vector<std::shared_ptr<Voice::State>> stateOwners;
     std::vector<Runtime> voices;
@@ -158,8 +166,9 @@ struct Mixer::Impl {
     std::mutex lifecycleMutex;
     std::uint64_t nextVoiceId=1;
 
-    Impl(int sampleRate,std::size_t maxVoiceCount):rate(sampleRate),maxVoices(maxVoiceCount) {
+    Impl(int sampleRate,std::size_t maxVoiceCount,AudioOutputOptions options):rate(sampleRate),maxVoices(maxVoiceCount),outputOptions(std::move(options)) {
         if(rate<=0||maxVoices==0)throw std::invalid_argument("invalid mixer configuration");
+        validateOutputOptions(outputOptions);
         stateOwners.reserve(maxVoices);voices.reserve(maxVoices);buses.reserve(busGains.size());busGains[0]=1;
     }
     ~Impl(){stop();for(auto& state:stateOwners){state->active=false;state->paused=false;state->finished=true;}}
@@ -180,6 +189,29 @@ struct Mixer::Impl {
         stateOwners.push_back(state);
         control->activeVoices.fetch_add(1,std::memory_order_relaxed);
         if(!control->commands.push(command)){control->activeVoices.fetch_sub(1,std::memory_order_relaxed);stateOwners.pop_back();throw std::runtime_error("mixer command queue is full");}
+        return state;
+    }
+
+    std::shared_ptr<Voice::State> add(const StreamingSound& sound,float volume,float pan,bool loop,std::string bus,bool positional,aether::Vec3 position,aether::Vec3 velocity) {
+        if(!std::isfinite(pan))throw std::invalid_argument("pan must be finite");
+        volume=level(volume,"volume must be finite");pan=aether::clamp(pan,-1,1);
+        if(sound.sampleRate()<=0||sound.channels()<1||sound.channels()>2||sound.frames()==0)
+            throw std::invalid_argument("streaming sound needs a non-empty mono or stereo WAV");
+        auto state=std::make_shared<Voice::State>();state->control=control;
+        state->stream=std::make_shared<StreamingSound>(sound);
+        std::lock_guard lock(control->producerMutex);reclaimFinishedStates();
+        const auto busIt=std::find_if(buses.begin(),buses.end(),[&](const Bus& item){return item.name==bus;});
+        if(busIt==buses.end())throw std::invalid_argument("unknown mixer bus");
+        if(control->activeVoices.load(std::memory_order_relaxed)>=maxVoices)throw std::runtime_error("mixer voice capacity reached");
+        state->id=nextVoiceId++;
+        AudioCommand command;command.kind=CommandKind::Add;command.id=state->id;command.state=state.get();
+        command.bus=static_cast<std::size_t>(busIt-buses.begin());command.first=volume;command.second=pan;
+        command.flag0=loop;command.flag1=positional;command.position=position;command.velocity=velocity;
+        stateOwners.push_back(state);control->activeVoices.fetch_add(1,std::memory_order_relaxed);
+        if(!control->commands.push(command)) {
+            control->activeVoices.fetch_sub(1,std::memory_order_relaxed);stateOwners.pop_back();
+            throw std::runtime_error("mixer command queue is full");
+        }
         return state;
     }
 
@@ -216,21 +248,24 @@ struct Mixer::Impl {
         std::fill_n(output,frames*2,0.0f);
         for(std::size_t index=0;index<voices.size();){Runtime& voice=voices[index];
             if(voice.paused){++index;continue;}
-            float pan=voice.pan,attenuation=1,step=1;
-            if(voice.positional){const auto offset=voice.position-listener.position;const float distance=aether::length(offset);const auto direction=distance>1e-8f?offset/distance:aether::Vec3{};const auto forward=aether::normalized(listener.forward);const auto up=aether::normalized(listener.up-forward*aether::dot(listener.up,forward));const auto right=aether::normalized(aether::cross(forward,up));pan=aether::clamp(aether::dot(direction,right),-1,1);attenuation=distance>=100?0:1/std::max(1.0f,distance);step=dopplerRatio(voice.position,voice.velocity,listener,343.0f);}
+            float pan=voice.pan,attenuation=1;double step=1;
+            const StreamingSound* stream=voice.state->stream.get();
+            if(stream)step=static_cast<double>(stream->sampleRate())/rate;
+            if(voice.positional){const auto offset=voice.position-listener.position;const float distance=aether::length(offset);const auto direction=distance>1e-8f?offset/distance:aether::Vec3{};const auto forward=aether::normalized(listener.forward);const auto up=aether::normalized(listener.up-forward*aether::dot(listener.up,forward));const auto right=aether::normalized(aether::cross(forward,up));pan=aether::clamp(aether::dot(direction,right),-1,1);attenuation=distance>=100?0:1/std::max(1.0f,distance);step*=dopplerRatio(voice.position,voice.velocity,listener,343.0f);}
             const float busGain=voice.bus<busGains.size()?busGains[voice.bus]:0;const float gain=voice.volume*attenuation*busGain;
             const float monoLeft=std::sqrt((1-pan)*0.5f)*gain,monoRight=std::sqrt((1+pan)*0.5f)*gain;
             const float stereoLeft=(pan>0?std::cos(pan*pi*0.5f):1.0f)*gain,stereoRight=(pan<0?std::cos(-pan*pi*0.5f):1.0f)*gain;
-            const auto& buffer=voice.state->buffer;const std::size_t count=buffer.frames();
+            const auto& buffer=voice.state->buffer;const int channels=stream?stream->channels():buffer.channels;
+            const std::size_t count=stream?stream->frames():buffer.frames();
             if(count==0){finishVoice(index);continue;}
             bool ended=false;
             for(std::size_t frame=0;frame<frames;++frame){
                 if(voice.loop){if(voice.cursor>=count)voice.cursor=std::fmod(voice.cursor,static_cast<double>(count));}
                 else if(voice.cursor>=count){ended=true;break;}
                 const std::size_t lo=std::min(static_cast<std::size_t>(voice.cursor),count-1),hi=voice.loop?(lo+1)%count:std::min(lo+1,count-1);const float fraction=static_cast<float>(voice.cursor-lo);
-                const std::size_t sampleIndex=lo*static_cast<std::size_t>(buffer.channels),nextIndex=hi*static_cast<std::size_t>(buffer.channels);
-                if(buffer.channels==1){const float sample=buffer.samples[sampleIndex]*(1-fraction)+buffer.samples[nextIndex]*fraction;output[frame*2]+=sample*monoLeft;output[frame*2+1]+=sample*monoRight;}
-                else {const float left=buffer.samples[sampleIndex]*(1-fraction)+buffer.samples[nextIndex]*fraction;const float right=buffer.samples[sampleIndex+1]*(1-fraction)+buffer.samples[nextIndex+1]*fraction;output[frame*2]+=left*stereoLeft;output[frame*2+1]+=right*stereoRight;}
+                auto readSample=[&](std::size_t at,int channel){return stream?stream->sample(at,channel):buffer.samples[at*static_cast<std::size_t>(channels)+static_cast<std::size_t>(channel)];};
+                if(channels==1){const float sample=readSample(lo,0)*(1-fraction)+readSample(hi,0)*fraction;output[frame*2]+=sample*monoLeft;output[frame*2+1]+=sample*monoRight;}
+                else {const float left=readSample(lo,0)*(1-fraction)+readSample(hi,0)*fraction;const float right=readSample(lo,1)*(1-fraction)+readSample(hi,1)*fraction;output[frame*2]+=left*stereoLeft;output[frame*2+1]+=right*stereoRight;}
                 voice.cursor+=step;
                 if(voice.positional)voice.position+=voice.velocity/static_cast<float>(rate);
             }
@@ -247,7 +282,7 @@ struct Mixer::Impl {
 
     void start() {
         std::lock_guard lifecycle(lifecycleMutex);if(running.load(std::memory_order_acquire))return;if(outputThread.joinable())outputThread.join();if(backend){backend->close();backend.reset();}
-        backend=detail::createAudioOutputBackend();backend->open(rate,2);
+        backend=detail::createAudioOutputBackend();backend->open(rate,2,outputOptions);
         running.store(true,std::memory_order_release);
         try {outputThread=std::thread(&Impl::outputLoop,this);}catch(...){running=false;backend->close();backend.reset();throw;}
     }
@@ -256,14 +291,19 @@ struct Mixer::Impl {
     }
 };
 
-Mixer::Mixer(int sampleRate,std::size_t maxVoices):rate(sampleRate),impl(std::make_unique<Impl>(sampleRate,maxVoices)){}
+Mixer::Mixer(int sampleRate,std::size_t maxVoices,AudioOutputOptions output):rate(sampleRate),impl(std::make_unique<Impl>(sampleRate,maxVoices,std::move(output))){}
 Mixer::~Mixer()=default;
 Voice Mixer::add(const Sound& sound,float volume,float pan,bool loop,std::string bus,bool positional,aether::Vec3 position,aether::Vec3 velocity){return Voice(impl->add(sound,volume,pan,loop,std::move(bus),positional,position,velocity));}
+Voice Mixer::add(const StreamingSound& sound,float volume,float pan,bool loop,std::string bus,bool positional,aether::Vec3 position,aether::Vec3 velocity){return Voice(impl->add(sound,volume,pan,loop,std::move(bus),positional,position,velocity));}
 Voice Mixer::play(const Sound& sound,float volume,float pan,bool loop,std::string bus,bool positional,aether::Vec3 position,aether::Vec3 velocity){Voice voice=add(sound,volume,pan,loop,std::move(bus),positional,position,velocity);start();return voice;}
+Voice Mixer::play(const StreamingSound& sound,float volume,float pan,bool loop,std::string bus,bool positional,aether::Vec3 position,aether::Vec3 velocity){Voice voice=add(sound,volume,pan,loop,std::move(bus),positional,position,velocity);start();return voice;}
 void Mixer::createBus(const std::string& name,float volume){if(name.empty()||name=="master")throw std::invalid_argument("invalid mixer bus name");volume=level(volume,"bus gain must be finite");std::lock_guard lock(impl->control->producerMutex);if(std::any_of(impl->buses.begin(),impl->buses.end(),[&](const auto& bus){return bus.name==name;}))throw std::invalid_argument("mixer bus already exists");if(impl->buses.size()>=impl->busGains.size())throw std::runtime_error("mixer bus capacity reached");const auto id=impl->buses.size();AudioCommand command;command.kind=CommandKind::BusVolume;command.bus=id;command.first=volume;if(!impl->control->commands.push(command))throw std::runtime_error("mixer command queue is full");impl->buses.push_back({name,volume});}
 void Mixer::setBusVolume(const std::string& name,float volume){volume=level(volume,"bus gain must be finite");std::lock_guard lock(impl->control->producerMutex);for(std::size_t i=0;i<impl->buses.size();++i)if(impl->buses[i].name==name){AudioCommand command;command.kind=CommandKind::BusVolume;command.bus=i;command.first=volume;if(!impl->control->commands.push(command))throw std::runtime_error("mixer command queue is full");impl->buses[i].gain=volume;return;}throw std::invalid_argument("unknown mixer bus");}
 void Mixer::setMasterVolume(float volume){volume=level(volume,"master gain must be finite");std::lock_guard lock(impl->control->producerMutex);AudioCommand command;command.kind=CommandKind::MasterVolume;command.first=volume;if(!impl->control->commands.push(command))throw std::runtime_error("mixer command queue is full");}
 void Mixer::setListener(AudioListener listener){std::lock_guard lock(impl->control->producerMutex);AudioCommand command;command.kind=CommandKind::Listener;command.listener=listener;if(!impl->control->commands.push(command))throw std::runtime_error("mixer command queue is full");}
+void Mixer::setOutputOptions(AudioOutputOptions options){validateOutputOptions(options);std::lock_guard lock(impl->lifecycleMutex);if(impl->running.load(std::memory_order_acquire))throw std::logic_error("stop mixer output before changing its device");impl->outputOptions=std::move(options);}
+const AudioOutputOptions& Mixer::outputOptions()const{return impl->outputOptions;}
+std::vector<AudioOutputDevice> enumerateOutputDevices(){return detail::listOutputDevices();}
 AudioBuffer Mixer::render(std::size_t frames){if(impl->running.load(std::memory_order_acquire))throw std::logic_error("offline render cannot run while mixer output is active");AudioBuffer output{rate,2,std::vector<float>(frames*2)};impl->renderInto(output.samples.data(),frames);return output;}
 void Mixer::renderInto(float* output,std::size_t frames){if(impl->running.load(std::memory_order_acquire))throw std::logic_error("renderInto cannot run while mixer output is active");impl->renderInto(output,frames);}
 void Mixer::start(){impl->start();}

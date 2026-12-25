@@ -7,6 +7,7 @@ int main() {
     using namespace aethergl;
     Framebuffer frame(800,450);
     Renderer renderer(frame);
+    renderer.pipeline.cullMode=CullMode::Back;
     Window window(WindowOptions{800,450,L"AetherGL - CPU renderer",true,WindowMode::Windowed,1.0f,-1});
     window.center();
     Camera camera;camera.position={0,0,4};camera.resize(800,450);

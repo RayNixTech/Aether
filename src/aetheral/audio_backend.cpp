@@ -3,9 +3,13 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <cerrno>
+#include <cstdint>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #ifdef _WIN32
@@ -28,13 +32,22 @@ class WinMMBackend final:public AudioOutputBackend {
     int channels_=0;
     std::size_t next_=0;
     std::atomic<bool> interrupted_{false};
-    static constexpr std::size_t blockFrames_=512;
+    std::size_t blockFrames_=512;
 public:
-    void open(int sampleRate,int channels)override {
+    void open(int sampleRate,int channels,const AudioOutputOptions& options)override {
         if(channels<1||channels>2)throw std::invalid_argument("WinMM output supports mono or stereo");
-        channels_=channels;interrupted_=false;
+        channels_=channels;interrupted_=false;blockFrames_=std::clamp<std::size_t>(options.bufferFrames,64,8192);
+        UINT deviceId=WAVE_MAPPER;
+        if(options.deviceName!="default"&&options.deviceName!="winmm:default") {
+            std::string_view selected=options.deviceName;
+            if(selected.starts_with("winmm:"))selected.remove_prefix(6);
+            unsigned index=0;const auto [end,error]=std::from_chars(selected.data(),selected.data()+selected.size(),index);
+            if(error!=std::errc{}||end!=selected.data()+selected.size()||index>=waveOutGetNumDevs())
+                throw std::invalid_argument("invalid WinMM output device id");
+            deviceId=static_cast<UINT>(index);
+        }
         WAVEFORMATEX format{};format.wFormatTag=WAVE_FORMAT_PCM;format.nChannels=static_cast<WORD>(channels);format.nSamplesPerSec=static_cast<DWORD>(sampleRate);format.wBitsPerSample=16;format.nBlockAlign=static_cast<WORD>(channels*2);format.nAvgBytesPerSec=static_cast<DWORD>(sampleRate*channels*2);
-        if(waveOutOpen(&device_,WAVE_MAPPER,&format,0,0,CALLBACK_NULL)!=MMSYSERR_NOERROR)throw std::runtime_error("waveOutOpen failed");
+        if(waveOutOpen(&device_,deviceId,&format,0,0,CALLBACK_NULL)!=MMSYSERR_NOERROR)throw std::runtime_error("waveOutOpen failed");
         try {for(auto& slot:slots_){slot.data.resize(blockFrames_*static_cast<std::size_t>(channels_));slot.header.lpData=reinterpret_cast<LPSTR>(slot.data.data());slot.header.dwBufferLength=static_cast<DWORD>(slot.data.size()*sizeof(std::int16_t));if(waveOutPrepareHeader(device_,&slot.header,sizeof(slot.header))!=MMSYSERR_NOERROR)throw std::runtime_error("waveOutPrepareHeader failed");slot.prepared=true;}}
         catch(...){close();throw;}
     }
@@ -63,12 +76,15 @@ class ALSABackend final:public AudioOutputBackend {
     int channels_=0;
     std::atomic<bool> interrupted_{false};
 public:
-    void open(int sampleRate,int channels)override {
+    void open(int sampleRate,int channels,const AudioOutputOptions& options)override {
         if(channels<1||channels>2)throw std::invalid_argument("ALSA output supports mono or stereo");
         channels_=channels;interrupted_=false;
-        int result=snd_pcm_open(&pcm_,"default",SND_PCM_STREAM_PLAYBACK,0);
+        const char* device=options.deviceName.empty()?"default":options.deviceName.c_str();
+        int result=snd_pcm_open(&pcm_,device,SND_PCM_STREAM_PLAYBACK,0);
         if(result<0)throw std::runtime_error(std::string("ALSA snd_pcm_open failed: ")+snd_strerror(result));
-        result=snd_pcm_set_params(pcm_,SND_PCM_FORMAT_S16_LE,SND_PCM_ACCESS_RW_INTERLEAVED,static_cast<unsigned>(channels),static_cast<unsigned>(sampleRate),1,100000);
+        const unsigned frameLatency=static_cast<unsigned>((static_cast<std::uint64_t>(options.bufferFrames)*1000+sampleRate-1)/sampleRate);
+        const unsigned latencyMs=std::max(options.latencyMs,frameLatency);
+        result=snd_pcm_set_params(pcm_,SND_PCM_FORMAT_S16_LE,SND_PCM_ACCESS_RW_INTERLEAVED,static_cast<unsigned>(channels),static_cast<unsigned>(sampleRate),1,latencyMs*1000);
         if(result<0){const std::string message=std::string("ALSA format setup failed: ")+snd_strerror(result);close();throw std::runtime_error(message);}
     }
     void write(const std::int16_t* input,std::size_t frames)override {
@@ -86,7 +102,7 @@ public:
 namespace {
 class UnavailableBackend final:public AudioOutputBackend {
 public:
-    void open(int,int)override {
+    void open(int,int,const AudioOutputOptions&)override {
 #ifdef __linux__
         throw std::runtime_error("Linux audio output requires ALSA development files at build time");
 #else
@@ -109,5 +125,36 @@ std::unique_ptr<AudioOutputBackend> createAudioOutputBackend() {
 #else
     return std::make_unique<UnavailableBackend>();
 #endif
+}
+
+std::vector<AudioOutputDevice> listOutputDevices() {
+    std::vector<AudioOutputDevice> devices;
+#ifdef _WIN32
+    devices.push_back({"default","System default output",true});
+    const UINT count=waveOutGetNumDevs();
+    for(UINT index=0;index<count;++index) {
+        WAVEOUTCAPSW caps{};
+        if(waveOutGetDevCapsW(index,&caps,sizeof(caps))!=MMSYSERR_NOERROR)continue;
+        const int length=WideCharToMultiByte(CP_UTF8,0,caps.szPname,-1,nullptr,0,nullptr,nullptr);
+        std::string name(length>0?static_cast<std::size_t>(length):0,'\0');
+        if(length>0){WideCharToMultiByte(CP_UTF8,0,caps.szPname,-1,name.data(),length,nullptr,nullptr);name.resize(static_cast<std::size_t>(length-1));}
+        devices.push_back({"winmm:"+std::to_string(index),std::move(name),false});
+    }
+#elif defined(__linux__) && defined(AETHERAL_HAS_ALSA)
+    void** hints=nullptr;
+    if(snd_device_name_hint(-1,"pcm",&hints)<0)return devices;
+    for(void** hint=hints;*hint;++hint) {
+        char* io=snd_device_name_get_hint(*hint,"IOID");
+        const bool playback=!io||std::string(io)=="Output";
+        if(io)std::free(io);
+        if(!playback)continue;
+        char* id=snd_device_name_get_hint(*hint,"NAME");
+        char* description=snd_device_name_get_hint(*hint,"DESC");
+        if(id&&*id)devices.push_back({id,description&&*description?description:id,std::string(id)=="default"});
+        if(id)std::free(id);if(description)std::free(description);
+    }
+    snd_device_name_free_hint(hints);
+#endif
+    return devices;
 }
 }
