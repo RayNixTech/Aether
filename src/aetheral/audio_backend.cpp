@@ -4,12 +4,14 @@
 #include <array>
 #include <atomic>
 #include <charconv>
+#include <chrono>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -80,7 +82,9 @@ public:
         if(channels<1||channels>2)throw std::invalid_argument("ALSA output supports mono or stereo");
         channels_=channels;interrupted_=false;
         const char* device=options.deviceName.empty()?"default":options.deviceName.c_str();
-        int result=snd_pcm_open(&pcm_,device,SND_PCM_STREAM_PLAYBACK,0);
+        // snd_pcm_t is not thread-safe. Non-blocking mode lets the writer thread poll the
+        // interrupt flag, so no other thread has to call into ALSA while it is running.
+        int result=snd_pcm_open(&pcm_,device,SND_PCM_STREAM_PLAYBACK,SND_PCM_NONBLOCK);
         if(result<0)throw std::runtime_error(std::string("ALSA snd_pcm_open failed: ")+snd_strerror(result));
         const unsigned frameLatency=static_cast<unsigned>((static_cast<std::uint64_t>(options.bufferFrames)*1000+sampleRate-1)/sampleRate);
         const unsigned latencyMs=std::max(options.latencyMs,frameLatency);
@@ -89,12 +93,25 @@ public:
     }
     void write(const std::int16_t* input,std::size_t frames)override {
         std::size_t offset=0;
-        while(offset<frames&&!interrupted_.load(std::memory_order_acquire)){const snd_pcm_sframes_t written=snd_pcm_writei(pcm_,input+offset*static_cast<std::size_t>(channels_),frames-offset);if(written>0){offset+=static_cast<std::size_t>(written);continue;}if(interrupted_)return;
-            const int result=written<0?snd_pcm_recover(pcm_,static_cast<int>(written),1):-EIO;if(result<0)throw std::runtime_error(std::string("ALSA audio write failed: ")+snd_strerror(result));}
+        while(offset<frames&&!interrupted_.load(std::memory_order_acquire)) {
+            const snd_pcm_sframes_t written=snd_pcm_writei(pcm_,input+offset*static_cast<std::size_t>(channels_),frames-offset);
+            if(written>0){offset+=static_cast<std::size_t>(written);continue;}
+            if(written==0||written==-EAGAIN){if(snd_pcm_wait(pcm_,10)<0)std::this_thread::sleep_for(std::chrono::milliseconds(2));continue;}
+            const int result=snd_pcm_recover(pcm_,static_cast<int>(written),1);
+            if(result<0)throw std::runtime_error(std::string("ALSA audio write failed: ")+snd_strerror(result));
+        }
     }
-    void drain()override{if(pcm_&&!interrupted_){const int result=snd_pcm_drain(pcm_);if(result<0&&!interrupted_)throw std::runtime_error(std::string("ALSA drain failed: ")+snd_strerror(result));}}
-    void interrupt()noexcept override{interrupted_.store(true,std::memory_order_release);if(pcm_)snd_pcm_drop(pcm_);}
-    void close()noexcept override{if(pcm_){interrupt();snd_pcm_close(pcm_);pcm_=nullptr;}channels_=0;}
+    void drain()override {
+        while(pcm_&&!interrupted_.load(std::memory_order_acquire)) {
+            const int result=snd_pcm_drain(pcm_);
+            if(result==-EAGAIN){std::this_thread::sleep_for(std::chrono::milliseconds(5));continue;}
+            if(result<0)throw std::runtime_error(std::string("ALSA drain failed: ")+snd_strerror(result));
+            return;
+        }
+    }
+    void interrupt()noexcept override{interrupted_.store(true,std::memory_order_release);}
+    // Callers join the writer thread before close().
+    void close()noexcept override{if(pcm_){interrupt();snd_pcm_drop(pcm_);snd_pcm_close(pcm_);pcm_=nullptr;}channels_=0;}
     ~ALSABackend()override{close();}
 };
 }
@@ -151,7 +168,8 @@ std::vector<AudioOutputDevice> listOutputDevices() {
         char* id=snd_device_name_get_hint(*hint,"NAME");
         char* description=snd_device_name_get_hint(*hint,"DESC");
         if(id&&*id)devices.push_back({id,description&&*description?description:id,std::string(id)=="default"});
-        if(id)std::free(id);if(description)std::free(description);
+        std::free(id);
+        std::free(description);
     }
     snd_device_name_free_hint(hints);
 #endif

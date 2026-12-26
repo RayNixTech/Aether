@@ -22,6 +22,11 @@ enum class DepthCompare {
     Always
 };
 
+enum class StencilCompare { Never, Less, LessEqual, Equal, NotEqual, GreaterEqual, Greater, Always };
+enum class StencilOp { Keep, Zero, Replace, IncrementClamp, DecrementClamp, Invert, IncrementWrap, DecrementWrap };
+enum class AttachmentLoadOp { Load, Clear, DontCare };
+enum class AttachmentStoreOp { Store, DontCare };
+
 enum class CullMode {
     None,
     Front,
@@ -33,6 +38,13 @@ enum class BlendMode {
     Alpha,
     Additive
 };
+
+enum class CpuBackendMode {
+    Automatic,
+    Scalar
+};
+
+bool cpuBackendSupportsAvx2() noexcept;
 
 struct RectI { int x=0,y=0,width=0,height=0; };
 
@@ -47,6 +59,14 @@ struct PipelineState {
     RectI viewport{}; // A zero width or height uses the full framebuffer.
     bool scissorTest=false;
     RectI scissor{};
+    bool stencilTest=false;
+    StencilCompare stencilCompare=StencilCompare::Always;
+    std::uint8_t stencilReference=0;
+    std::uint8_t stencilReadMask=0xff;
+    std::uint8_t stencilWriteMask=0xff;
+    StencilOp stencilFail=StencilOp::Keep;
+    StencilOp depthFail=StencilOp::Keep;
+    StencilOp stencilPass=StencilOp::Keep;
 };
 
 struct RenderPass {
@@ -54,6 +74,14 @@ struct RenderPass {
     bool clearDepth=true;
     Vec4 clearColorValue{0,0,0,1};
     float clearDepthValue=1.0f;
+    bool clearStencil=true;
+    std::uint8_t clearStencilValue=0;
+    AttachmentLoadOp colorLoad=AttachmentLoadOp::Clear;
+    AttachmentLoadOp depthLoad=AttachmentLoadOp::Clear;
+    AttachmentLoadOp stencilLoad=AttachmentLoadOp::Clear;
+    AttachmentStoreOp colorStore=AttachmentStoreOp::Store;
+    AttachmentStoreOp depthStore=AttachmentStoreOp::Store;
+    AttachmentStoreOp stencilStore=AttachmentStoreOp::Store;
 };
 
 struct Renderer {
@@ -66,10 +94,13 @@ struct Renderer {
     Framebuffer& framebuffer;
     std::shared_ptr<RenderDebug> diagnostics;
     std::shared_ptr<DeviceToken> deviceToken;
+    std::vector<Vec4> blurScratch;
     unsigned workerCount=0; // 0 selects up to 16 hardware workers; 1 forces serial rendering.
+    CpuBackendMode cpuBackendMode=CpuBackendMode::Automatic;
     bool sortOpaqueFrontToBack=true;
     PipelineState pipeline{};
     void beginPass(const RenderPass& pass={});
+    void endPass(const RenderPass& pass={});
     void drawMesh(const Mesh& mesh, const Mat4& model=Mat4::identity(),
                   const Mat4& view=Mat4::identity(), const Mat4& projection=Mat4::identity(),
                   const Material* material=nullptr, const std::vector<PointLight>& lights={},

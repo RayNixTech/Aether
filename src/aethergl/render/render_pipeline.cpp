@@ -35,6 +35,7 @@ void RenderPipeline::execute(Renderer& renderer) const {
         try {
             renderer.beginPass(pass.renderPass);
             pass.execute(renderer);
+            renderer.endPass(pass.renderPass);
         } catch(const std::exception& error) {
             if(renderer.diagnostics)renderer.diagnostics->error("pipeline",pass.name+": "+error.what());
             throw;

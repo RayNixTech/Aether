@@ -11,7 +11,42 @@
 
 namespace aethergl {
 namespace {
-constexpr std::size_t maxItems=10'000'000;
+constexpr std::uintmax_t maxSceneInputBytes=256ull*1024*1024;
+constexpr std::size_t maxSceneItems=1'000'000;
+constexpr std::size_t maxSceneNodes=100'000;
+constexpr std::size_t maxSceneResources=100'000;
+constexpr std::size_t maxSceneVertices=4'000'000;
+constexpr std::size_t maxSceneFaces=4'000'000;
+constexpr std::size_t maxSceneImageDimension=16'384;
+constexpr std::size_t maxSceneImagePixels=16'000'000;
+
+struct LoadBudget {
+    std::size_t nodes=0,resources=0,vertices=0,faces=0;
+    void add(std::size_t& current,std::size_t amount,std::size_t limit,const char* message) {
+        if(current>limit||amount>limit-current)throw std::length_error(message);
+        current+=amount;
+    }
+    void reserveNodes(std::size_t amount) {
+        add(nodes,amount,maxSceneNodes,"scene node count exceeds the 100000 node limit");
+    }
+    void addResource() {
+        add(resources,1,maxSceneResources,"scene resource count exceeds the 100000 resource limit");
+    }
+    void addVertices(std::size_t amount) {
+        add(vertices,amount,maxSceneVertices,"scene mesh vertex count exceeds the 4000000 vertex limit");
+    }
+    void addFaces(std::size_t amount) {
+        add(faces,amount,maxSceneFaces,"scene mesh face count exceeds the 4000000 face limit");
+    }
+};
+
+void checkSceneInputSize(const std::filesystem::path& path) {
+    std::error_code error;
+    const auto size=std::filesystem::file_size(path,error);
+    if(error)throw std::runtime_error("cannot determine scene file size: "+path.string());
+    if(size>maxSceneInputBytes)throw std::length_error("scene file exceeds the 256 MiB input limit: "+path.string());
+}
+
 void require(bool ok,const char* message){if(!ok)throw std::runtime_error(message);}
 void validateTextureForSave(const std::shared_ptr<Texture>& texture){
     if(!texture)return;texture->validate();
@@ -32,7 +67,7 @@ void validateNodeForSave(const Node& node,std::size_t depth){
     if(node.material)validateMaterialForSave(*node.material);
     for(const auto& child:node.children){if(!child)throw std::runtime_error("scene contains a null child");validateNodeForSave(*child,depth+1);}
 }
-std::size_t readCount(std::istream& in){std::size_t value=0;require(static_cast<bool>(in>>value),"invalid scene count");if(value>maxItems)throw std::runtime_error("scene count exceeds the supported limit");return value;}
+std::size_t readCount(std::istream& in,std::size_t limit=maxSceneItems){std::size_t value=0;require(static_cast<bool>(in>>value),"invalid scene count");if(value>limit)throw std::length_error("scene count exceeds its supported limit");return value;}
 void writeVec2(std::ostream& out,Vec2 v){out<<v.x<<' '<<v.y<<' ';}
 void writeVec3(std::ostream& out,Vec3 v){out<<v.x<<' '<<v.y<<' '<<v.z<<' ';}
 void writeVec4(std::ostream& out,Vec4 v){out<<v.x<<' '<<v.y<<' '<<v.z<<' '<<v.w<<' ';}
@@ -46,11 +81,15 @@ void writeTexture(std::ostream& out,const std::shared_ptr<Texture>& texture){
        <<static_cast<int>(texture->colorSpace)<<' '<<texture->maxAnisotropy<<' '<<texture->pixels.size()<<'\n';
     for(const auto& pixel:texture->pixels)out<<static_cast<unsigned>(pixel.r)<<' '<<static_cast<unsigned>(pixel.g)<<' '<<static_cast<unsigned>(pixel.b)<<' '<<static_cast<unsigned>(pixel.a)<<'\n';
 }
-std::shared_ptr<Texture> readTexture(std::istream& in){
+std::shared_ptr<Texture> readTexture(std::istream& in,LoadBudget& budget){
     bool present=false;require(static_cast<bool>(in>>present),"invalid scene texture flag");if(!present)return{};
+    budget.addResource();
     int width=0,height=0,filter=0,u=0,v=0,colorSpace=0,anisotropy=0;require(static_cast<bool>(in>>width>>height>>filter>>u>>v>>colorSpace>>anisotropy),"invalid scene texture header");
     if(width<=0||height<=0||filter<0||filter>3||u<0||u>2||v<0||v>2||colorSpace<0||colorSpace>1||anisotropy<1)throw std::runtime_error("scene texture settings are invalid");
-    const auto count=readCount(in);if(static_cast<std::uint64_t>(width)*static_cast<std::uint64_t>(height)!=count)throw std::runtime_error("scene texture pixel count does not match dimensions");
+    const auto w=static_cast<std::size_t>(width),h=static_cast<std::size_t>(height);
+    if(w>maxSceneImageDimension||h>maxSceneImageDimension||w>std::numeric_limits<std::size_t>::max()/h||w*h>maxSceneImagePixels)
+        throw std::length_error("scene texture dimensions exceed the supported image limit");
+    const auto count=readCount(in,maxSceneImagePixels);if(w*h!=count)throw std::runtime_error("scene texture pixel count does not match dimensions");
     std::vector<Color> pixels;pixels.reserve(count);for(std::size_t i=0;i<count;++i){unsigned r=0,g=0,b=0,a=0;require(static_cast<bool>(in>>r>>g>>b>>a),"invalid scene texture pixel");if(r>255||g>255||b>255||a>255)throw std::runtime_error("scene texture channel out of range");pixels.push_back({static_cast<std::uint8_t>(r),static_cast<std::uint8_t>(g),static_cast<std::uint8_t>(b),static_cast<std::uint8_t>(a)});}
     auto texture=std::make_shared<Texture>(width,height,std::move(pixels));texture->filter=static_cast<Texture::Filter>(filter);texture->addressU=static_cast<Texture::AddressMode>(u);texture->addressV=static_cast<Texture::AddressMode>(v);texture->colorSpace=static_cast<Texture::ColorSpace>(colorSpace);texture->maxAnisotropy=anisotropy;return texture;
 }
@@ -59,11 +98,11 @@ void writeMaterial(std::ostream& out,const Material& m){
     out<<m.shininess<<' '<<m.ambient<<' '<<m.roughness<<' '<<m.metallic<<' '<<m.alphaCutoff<<' '<<static_cast<int>(m.alphaMode)<<' '<<std::quoted(m.texturePath.generic_string())<<'\n';
     writeTexture(out,m.texture);writeTexture(out,m.normalTexture);writeTexture(out,m.emissionTexture);
 }
-Material readMaterial(std::istream& in){
+Material readMaterial(std::istream& in,LoadBudget& budget){
     Material m;int alpha=0;std::string texturePath;m.color=readVec4(in);m.specular=readVec3(in);m.emissive=readVec3(in);
     require(static_cast<bool>(in>>m.shininess>>m.ambient>>m.roughness>>m.metallic>>m.alphaCutoff>>alpha>>std::quoted(texturePath)),"invalid scene material");
     if(alpha<0||alpha>2)throw std::runtime_error("invalid scene alpha mode");m.alphaMode=static_cast<AlphaMode>(alpha);m.texturePath=std::filesystem::path(texturePath);
-    m.texture=readTexture(in);m.normalTexture=readTexture(in);m.emissionTexture=readTexture(in);m.validate();return m;
+    m.texture=readTexture(in,budget);m.normalTexture=readTexture(in,budget);m.emissionTexture=readTexture(in,budget);m.validate();return m;
 }
 void writeUniform(std::ostream& out,const ShaderUniform& uniform){
     std::visit([&](const auto& value){using T=std::decay_t<decltype(value)>;
@@ -96,14 +135,14 @@ void writeMesh(std::ostream& out,const Mesh& mesh){
     out<<mesh.materialIds.size()<<'\n';for(const auto& id:mesh.materialIds)out<<std::quoted(id)<<'\n';
     out<<mesh.materials.size()<<'\n';for(const auto& [name,material]:mesh.materials){out<<std::quoted(name)<<'\n';writeMaterial(out,material);}
 }
-Mesh readMesh(std::istream& in){
-    Mesh mesh;auto count=readCount(in);mesh.positions.reserve(count);for(std::size_t i=0;i<count;++i)mesh.positions.push_back(readVec3(in));
-    count=readCount(in);mesh.normals.reserve(count);for(std::size_t i=0;i<count;++i)mesh.normals.push_back(readVec3(in));
-    count=readCount(in);mesh.uvs.reserve(count);for(std::size_t i=0;i<count;++i)mesh.uvs.push_back(readVec2(in));
-    count=readCount(in);mesh.colors.reserve(count);for(std::size_t i=0;i<count;++i)mesh.colors.push_back(readVec4(in));
-    count=readCount(in);mesh.triangles.reserve(count);for(std::size_t i=0;i<count;++i){std::array<std::uint32_t,3> t{};require(static_cast<bool>(in>>t[0]>>t[1]>>t[2]),"invalid scene triangle");mesh.triangles.push_back(t);}
-    count=readCount(in);mesh.materialIds.reserve(count);for(std::size_t i=0;i<count;++i){std::string id;require(static_cast<bool>(in>>std::quoted(id)),"invalid scene material id");mesh.materialIds.push_back(std::move(id));}
-    count=readCount(in);for(std::size_t i=0;i<count;++i){std::string name;require(static_cast<bool>(in>>std::quoted(name)),"invalid scene mesh material name");if(!mesh.materials.emplace(std::move(name),readMaterial(in)).second)throw std::runtime_error("duplicate scene mesh material");}
+Mesh readMesh(std::istream& in,LoadBudget& budget){
+    Mesh mesh;auto count=readCount(in,maxSceneVertices);budget.addVertices(count);mesh.positions.reserve(count);for(std::size_t i=0;i<count;++i)mesh.positions.push_back(readVec3(in));
+    count=readCount(in,maxSceneVertices);mesh.normals.reserve(count);for(std::size_t i=0;i<count;++i)mesh.normals.push_back(readVec3(in));
+    count=readCount(in,maxSceneVertices);mesh.uvs.reserve(count);for(std::size_t i=0;i<count;++i)mesh.uvs.push_back(readVec2(in));
+    count=readCount(in,maxSceneVertices);mesh.colors.reserve(count);for(std::size_t i=0;i<count;++i)mesh.colors.push_back(readVec4(in));
+    count=readCount(in,maxSceneFaces);budget.addFaces(count);mesh.triangles.reserve(count);for(std::size_t i=0;i<count;++i){std::array<std::uint32_t,3> t{};require(static_cast<bool>(in>>t[0]>>t[1]>>t[2]),"invalid scene triangle");mesh.triangles.push_back(t);}
+    count=readCount(in,maxSceneFaces);mesh.materialIds.reserve(count);for(std::size_t i=0;i<count;++i){std::string id;require(static_cast<bool>(in>>std::quoted(id)),"invalid scene material id");mesh.materialIds.push_back(std::move(id));}
+    count=readCount(in,maxSceneResources);for(std::size_t i=0;i<count;++i){budget.addResource();std::string name;require(static_cast<bool>(in>>std::quoted(name)),"invalid scene mesh material name");if(!mesh.materials.emplace(std::move(name),readMaterial(in,budget)).second)throw std::runtime_error("duplicate scene mesh material");}
     mesh.validate();return mesh;
 }
 void writeNode(std::ostream& out,const Node& node,std::size_t depth){
@@ -114,12 +153,12 @@ void writeNode(std::ostream& out,const Node& node,std::size_t depth){
     out<<static_cast<bool>(node.shader)<<'\n';if(node.shader){out<<std::quoted(node.shader->aetherSource)<<'\n'<<node.shader->uniforms.size()<<'\n';for(const auto& [name,value]:node.shader->uniforms){out<<std::quoted(name)<<' ';writeUniform(out,value);}}
     out<<node.children.size()<<'\n';for(const auto& child:node.children){if(!child)throw std::runtime_error("scene contains a null child");writeNode(out,*child,depth+1);}out<<"ENDNODE\n";
 }
-std::shared_ptr<Node> readNode(std::istream& in,std::size_t depth,int version){
+std::shared_ptr<Node> readNode(std::istream& in,std::size_t depth,int version,LoadBudget& budget){
     if(depth>1024)throw std::runtime_error("scene graph nesting exceeds the supported limit");
     std::string tag;require(static_cast<bool>(in>>tag)&&tag=="NODE","invalid scene node tag");auto node=std::make_shared<Node>();require(static_cast<bool>(in>>std::quoted(node->name)),"invalid scene node name");node->position=readVec3(in);node->rotation=readVec3(in);node->scale=readVec3(in);
-    bool hasMesh=false,hasMaterial=false;require(static_cast<bool>(in>>hasMesh),"invalid scene mesh flag");if(hasMesh)node->mesh=std::make_shared<Mesh>(readMesh(in));require(static_cast<bool>(in>>hasMaterial),"invalid scene material flag");if(hasMaterial)node->material=readMaterial(in);
-    if(version>=2){bool hasShader=false;require(static_cast<bool>(in>>hasShader),"invalid scene shader flag");if(hasShader){std::string source;require(static_cast<bool>(in>>std::quoted(source)),"invalid saved Aether shader source");node->shader=AetherShaderCompiler::compile(source);const auto uniforms=readCount(in);for(std::size_t i=0;i<uniforms;++i){std::string name;require(static_cast<bool>(in>>std::quoted(name)),"invalid saved shader uniform name");auto value=readUniform(in);const auto found=node->shader->uniforms.find(name);if(found==node->shader->uniforms.end())node->shader->uniforms.emplace(std::move(name),std::move(value));else{if(found->second.index()!=value.index())throw std::runtime_error("saved shader uniform does not match its Aether source: "+name);found->second=std::move(value);}}}}
-    const auto children=readCount(in);node->children.reserve(children);for(std::size_t i=0;i<children;++i)node->add(readNode(in,depth+1,version));require(static_cast<bool>(in>>tag)&&tag=="ENDNODE","invalid scene node ending");return node;
+    bool hasMesh=false,hasMaterial=false;require(static_cast<bool>(in>>hasMesh),"invalid scene mesh flag");if(hasMesh){budget.addResource();node->mesh=std::make_shared<Mesh>(readMesh(in,budget));}require(static_cast<bool>(in>>hasMaterial),"invalid scene material flag");if(hasMaterial){budget.addResource();node->material=readMaterial(in,budget);}
+    if(version>=2){bool hasShader=false;require(static_cast<bool>(in>>hasShader),"invalid scene shader flag");if(hasShader){budget.addResource();std::string source;require(static_cast<bool>(in>>std::quoted(source)),"invalid saved Aether shader source");node->shader=AetherShaderCompiler::compile(source);const auto uniforms=readCount(in,maxSceneResources);for(std::size_t i=0;i<uniforms;++i){budget.addResource();std::string name;require(static_cast<bool>(in>>std::quoted(name)),"invalid saved shader uniform name");auto value=readUniform(in);const auto found=node->shader->uniforms.find(name);if(found==node->shader->uniforms.end())node->shader->uniforms.emplace(std::move(name),std::move(value));else{if(found->second.index()!=value.index())throw std::runtime_error("saved shader uniform does not match its Aether source: "+name);found->second=std::move(value);}}}}
+    const auto children=readCount(in,maxSceneNodes);budget.reserveNodes(children);node->children.reserve(children);for(std::size_t i=0;i<children;++i)node->add(readNode(in,depth+1,version,budget));require(static_cast<bool>(in>>tag)&&tag=="ENDNODE","invalid scene node ending");return node;
 }
 }
 
@@ -129,6 +168,6 @@ void Scene::save(const std::filesystem::path& path)const{
     out<<"AETHER_SCENE 2\n"<<std::setprecision(std::numeric_limits<float>::max_digits10)<<roots.size()<<'\n';for(const auto& root:roots){if(!root)throw std::runtime_error("scene contains a null root node");writeNode(out,*root,0);}out.flush();if(!out)throw std::runtime_error("failed while writing scene file: "+path.string());
 }
 Scene Scene::load(const std::filesystem::path& path){
-    std::ifstream in(path,std::ios::binary);if(!in)throw std::runtime_error("could not open scene file for reading: "+path.string());std::string magic;int version=0;require(static_cast<bool>(in>>magic>>version)&&magic=="AETHER_SCENE","invalid Aether scene file");if(version<1||version>2)throw std::runtime_error("unsupported Aether scene version: "+std::to_string(version));Scene scene;const auto roots=readCount(in);scene.roots.reserve(roots);for(std::size_t i=0;i<roots;++i)scene.roots.push_back(readNode(in,0,version));std::string trailing;if(in>>trailing)throw std::runtime_error("unexpected data after scene file");return scene;
+    std::ifstream in(path,std::ios::binary);if(!in)throw std::runtime_error("could not open scene file for reading: "+path.string());checkSceneInputSize(path);std::string magic;int version=0;require(static_cast<bool>(in>>magic>>version)&&magic=="AETHER_SCENE","invalid Aether scene file");if(version<1||version>2)throw std::runtime_error("unsupported Aether scene version: "+std::to_string(version));Scene scene;LoadBudget budget;const auto roots=readCount(in,maxSceneNodes);budget.reserveNodes(roots);scene.roots.reserve(roots);for(std::size_t i=0;i<roots;++i)scene.roots.push_back(readNode(in,0,version,budget));std::string trailing;if(in>>trailing)throw std::runtime_error("unexpected data after scene file");return scene;
 }
 }

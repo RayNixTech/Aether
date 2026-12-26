@@ -1,6 +1,7 @@
 #pragma once
 
 #include <aethergl/types.hpp>
+#include <aethergl/render/resource_bindings.hpp>
 
 #include <functional>
 #include <filesystem>
@@ -35,19 +36,24 @@ struct ShaderFragmentInput {
     Vec4 color{1,1,1,1}; // Base color after material and base texture.
     Vec3 cameraPosition{};
     float depth=1.0f;
+    const DescriptorSet* descriptors=nullptr;
+    Vec2 uvDx{},uvDy{};
 };
 
 struct ShaderProgram {
     using Uniforms=std::map<std::string,ShaderUniform>;
     using VertexStage=std::function<ShaderVertexOutput(const ShaderVertexInput&,const Uniforms&)>;
     using FragmentStage=std::function<Vec4(const ShaderFragmentInput&,const Uniforms&)>;
+    using FragmentDiscardStage=std::function<bool(Vec4,const ShaderFragmentInput&,const Uniforms&)>;
 
     std::string name;
     std::string aetherSource;
     bool threadSafe=false;
     Uniforms uniforms;
+    std::shared_ptr<const DescriptorSet> descriptors;
     VertexStage vertex;
     FragmentStage fragment;
+    FragmentDiscardStage discard;
 
     template<class T> void set(std::string key,T value) {
         uniforms.insert_or_assign(std::move(key),ShaderUniform{std::move(value)});

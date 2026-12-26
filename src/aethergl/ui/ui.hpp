@@ -35,7 +35,7 @@ private:
     bool currentMouseDown=false;
     bool previousMouseDown=false;
     bool mousePressedThisFrame=false;
-    bool draggingSlider=false;
+    const float* activeSlider=nullptr; // value of the slider being dragged
     int viewportWidth_=1,viewportHeight_=1,inputWidth_=1,inputHeight_=1,designWidth_=1,designHeight_=1;
     float userScale_=1,scale_=1;
     bool externalViewport_=false,designSizeSet_=false;

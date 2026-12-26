@@ -88,7 +88,35 @@ void Window::center(int monitorIndex){if(!handle||isFullscreen)return;HWND hwnd=
 void Window::setTitle(const std::wstring& s){if(handle&&!SetWindowTextW(static_cast<HWND>(handle),s.c_str()))throw std::runtime_error("SetWindowTextW failed");}
 void Window::maximize(){if(handle)ShowWindow(static_cast<HWND>(handle),SW_MAXIMIZE);}
 void Window::setFullscreen(bool enabled,int monitorIndex){if(!handle||enabled==isFullscreen)return;HWND hwnd=static_cast<HWND>(handle);if(enabled){RECT r{};GetWindowRect(hwnd,&r);savedWindowRect={r.left,r.top,r.right,r.bottom};savedStyle=static_cast<std::uintptr_t>(GetWindowLongPtrW(hwnd,GWL_STYLE));savedExtendedStyle=static_cast<std::uintptr_t>(GetWindowLongPtrW(hwnd,GWL_EXSTYLE));restoreMaximized=IsZoomed(hwnd)!=FALSE;restoreTopmost=(savedExtendedStyle&WS_EX_TOPMOST)!=0;MONITORINFO info{};info.cbSize=sizeof(info);if(!GetMonitorInfoW(WindowImpl::monitorForWindow(hwnd,monitorIndex),&info))throw std::runtime_error("GetMonitorInfoW failed");SetWindowLongPtrW(hwnd,GWL_STYLE,WS_POPUP|WS_VISIBLE);SetWindowLongPtrW(hwnd,GWL_EXSTYLE,static_cast<LONG_PTR>(savedExtendedStyle)&~WS_EX_WINDOWEDGE&~WS_EX_CLIENTEDGE);const RECT b=info.rcMonitor;if(!SetWindowPos(hwnd,HWND_TOP,b.left,b.top,b.right-b.left,b.bottom-b.top,SWP_FRAMECHANGED|SWP_NOOWNERZORDER|SWP_NOACTIVATE)){SetWindowLongPtrW(hwnd,GWL_STYLE,static_cast<LONG_PTR>(savedStyle));SetWindowLongPtrW(hwnd,GWL_EXSTYLE,static_cast<LONG_PTR>(savedExtendedStyle));throw std::runtime_error("could not enter borderless fullscreen");}isFullscreen=true;}else{SetWindowLongPtrW(hwnd,GWL_STYLE,static_cast<LONG_PTR>(savedStyle));SetWindowLongPtrW(hwnd,GWL_EXSTYLE,static_cast<LONG_PTR>(savedExtendedStyle));const int left=static_cast<int>(savedWindowRect[0]),top=static_cast<int>(savedWindowRect[1]),w=static_cast<int>(savedWindowRect[2]-savedWindowRect[0]),h=static_cast<int>(savedWindowRect[3]-savedWindowRect[1]);if(!SetWindowPos(hwnd,restoreTopmost?HWND_TOPMOST:HWND_NOTOPMOST,left,top,w,h,SWP_FRAMECHANGED|SWP_NOACTIVATE))throw std::runtime_error("could not leave borderless fullscreen");isFullscreen=false;if(restoreMaximized)ShowWindow(hwnd,SW_MAXIMIZE);}}
-void Window::present(const Framebuffer& frame){if(!handle||frame.width<=0||frame.height<=0||frame.pixels.empty())return;BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);info.bmiHeader.biWidth=frame.width;info.bmiHeader.biHeight=-frame.height;info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;info.bmiHeader.biCompression=BI_RGB;std::vector<std::uint32_t> bgra(frame.pixels.size());for(std::size_t i=0;i<frame.pixels.size();++i){const auto c=frame.pixels[i];bgra[i]=(std::uint32_t(c.a)<<24)|(std::uint32_t(c.r)<<16)|(std::uint32_t(c.g)<<8)|c.b;}HWND hwnd=static_cast<HWND>(handle);RECT r{};GetClientRect(hwnd,&r);HDC dc=GetDC(hwnd);if(!dc)return;SetStretchBltMode(dc,HALFTONE);StretchDIBits(dc,0,0,r.right,r.bottom,0,0,frame.width,frame.height,bgra.data(),&info,DIB_RGB_COLORS,SRCCOPY);ReleaseDC(hwnd,dc);}
+void Window::present(const Framebuffer& frame) {
+    if(!handle||frame.width<=0||frame.height<=0||frame.pixels.empty())return;
+    static_assert(sizeof(Color)==4);
+    BITMAPV4HEADER info{};
+    info.bV4Size=sizeof(info);
+    info.bV4Width=frame.width;
+    info.bV4Height=-frame.height;
+    info.bV4Planes=1;
+    info.bV4BitCount=32;
+    info.bV4V4Compression=BI_BITFIELDS;
+    info.bV4RedMask=0x000000ff;
+    info.bV4GreenMask=0x0000ff00;
+    info.bV4BlueMask=0x00ff0000;
+    HWND hwnd=static_cast<HWND>(handle);
+    RECT r{};GetClientRect(hwnd,&r);
+    HDC dc=GetDC(hwnd);
+    if(!dc)return;
+    const auto* bitmapInfo=reinterpret_cast<const BITMAPINFO*>(&info);
+    if(frame.width==r.right&&frame.height==r.bottom) {
+        SetDIBitsToDevice(dc,0,0,static_cast<DWORD>(frame.width),static_cast<DWORD>(frame.height),
+                          0,0,0,static_cast<UINT>(frame.height),frame.pixels.data(),bitmapInfo,
+                          DIB_RGB_COLORS);
+    } else {
+        SetStretchBltMode(dc,HALFTONE);
+        StretchDIBits(dc,0,0,r.right,r.bottom,0,0,frame.width,frame.height,
+                      frame.pixels.data(),bitmapInfo,DIB_RGB_COLORS,SRCCOPY);
+    }
+    ReleaseDC(hwnd,dc);
+}
 } // namespace aethergl
 #elif !defined(AETHERGL_HAS_X11)
 namespace aethergl {

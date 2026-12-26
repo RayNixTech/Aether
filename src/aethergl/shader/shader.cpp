@@ -9,7 +9,7 @@
 
 namespace aethergl {
 namespace {
-enum class FragmentOpKind { BaseColor,Normal,UV,Depth,Constant,Multiply,Add,Alpha };
+enum class FragmentOpKind { BaseColor,Normal,UV,Depth,Constant,SampleTexture,Multiply,Add,Alpha };
 struct FragmentOp { FragmentOpKind kind;std::string uniform; };
 
 std::string trim(std::string value){
@@ -51,11 +51,12 @@ Vec4 addColor(Vec4 color,const ShaderUniform& uniform){
 void ShaderProgram::validate() const {
     if(name.empty())throw std::invalid_argument("shader program name cannot be empty");
     if(!vertex&&!fragment)throw std::invalid_argument("shader program must provide a vertex or fragment stage");
+    if(descriptors)descriptors->validate();
 }
 
 std::shared_ptr<ShaderProgram> AetherShaderCompiler::compile(const std::string& source){
     std::istringstream sourceStream(source);std::string text;int version=0;bool header=false,hasName=false,hasVertex=false,hasFragment=false;
-    auto program=std::make_shared<ShaderProgram>();std::vector<FragmentOp> operations;
+    auto program=std::make_shared<ShaderProgram>();std::vector<FragmentOp> operations;std::vector<std::string> discardThresholds;
     while(std::getline(sourceStream,text)){
         text=trim(std::move(text));if(text.empty()||text[0]=='#'||text.rfind("//",0)==0)continue;
         std::istringstream line(text);std::string directive;if(!(line>>directive))continue;
@@ -74,6 +75,15 @@ std::shared_ptr<ShaderProgram> AetherShaderCompiler::compile(const std::string& 
             std::string operation;if(!(line>>operation))throw std::invalid_argument("Aether fragment operation is missing");
             if(operation=="base_color"||operation=="normal"||operation=="uv"||operation=="depth"){
                 noExtra(line);const auto kind=operation=="base_color"?FragmentOpKind::BaseColor:operation=="normal"?FragmentOpKind::Normal:operation=="uv"?FragmentOpKind::UV:FragmentOpKind::Depth;operations.push_back({kind,{}});
+            }else if(operation=="sample"){
+                std::string binding;if(!(line>>binding)||binding.empty())throw std::invalid_argument("Aether texture sample needs a binding name");
+                noExtra(line);operations.push_back({FragmentOpKind::SampleTexture,std::move(binding)});
+            }else if(operation=="discard"){
+                std::string uniform;if(!(line>>uniform))throw std::invalid_argument("Aether discard needs a threshold uniform");
+                noExtra(line);const auto found=program->uniforms.find(uniform);
+                if(found==program->uniforms.end()||!std::holds_alternative<float>(found->second))
+                    throw std::invalid_argument("Aether discard threshold must name a float uniform");
+                discardThresholds.push_back(std::move(uniform));
             }else if(operation=="constant"||operation=="multiply"||operation=="add"||operation=="alpha"){
                 std::string uniform;if(!(line>>uniform))throw std::invalid_argument("Aether fragment operation needs a uniform name");noExtra(line);
                 const auto found=program->uniforms.find(uniform);if(found==program->uniforms.end())throw std::invalid_argument("unknown Aether shader uniform: "+uniform);
@@ -96,12 +106,21 @@ std::shared_ptr<ShaderProgram> AetherShaderCompiler::compile(const std::string& 
             case FragmentOpKind::UV:color={input.uv.x,input.uv.y,0,1};break;
             case FragmentOpKind::Depth:color={input.depth,input.depth,input.depth,1};break;
             case FragmentOpKind::Constant:{const auto& value=uniforms.at(operation.uniform);if(const auto* v=std::get_if<Vec3>(&value))color={v->x,v->y,v->z,1};else color=std::get<Vec4>(value);break;}
+            case FragmentOpKind::SampleTexture:{
+                if(!input.descriptors)throw std::invalid_argument("Aether shader needs a descriptor set for texture sampling");
+                color=input.descriptors->sampleTexture(operation.uniform,input.uv,0,input.uvDx,input.uvDy).toFloat();break;
+            }
             case FragmentOpKind::Multiply:color=multiplyColor(color,uniforms.at(operation.uniform));break;
             case FragmentOpKind::Add:color=addColor(color,uniforms.at(operation.uniform));break;
             case FragmentOpKind::Alpha:color.w=std::get<float>(uniforms.at(operation.uniform));break;
             }
         }
         return color;
+    };
+    if(!discardThresholds.empty())program->discard=[thresholds=std::move(discardThresholds)](
+        Vec4 color,const ShaderFragmentInput&,const ShaderProgram::Uniforms& uniforms) {
+        for(const auto& name:thresholds)if(color.w<std::get<float>(uniforms.at(name)))return true;
+        return false;
     };
     program->validate();return program;
 }

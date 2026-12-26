@@ -1,4 +1,5 @@
 #include <aethergl/types.hpp>
+#include "renderer_detail.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -27,9 +28,11 @@ Color Color::fromFloat(Vec4 v) {
 }
 Vec4 Color::toFloat() const { return {r/255.0f,g/255.0f,b/255.0f,a/255.0f}; }
 
-Framebuffer::Framebuffer(int w,int h,FramebufferMode mode):storageMode(mode) {
+Framebuffer::Framebuffer(int w,int h,FramebufferMode mode,unsigned samples):sampleCount(samples),storageMode(mode) {
     if(mode!=FramebufferMode::Compact&&mode!=FramebufferMode::HDR)
         throw std::invalid_argument("invalid framebuffer mode");
+    if(samples!=1&&samples!=2&&samples!=4&&samples!=8)
+        throw std::invalid_argument("framebuffer sample count must be 1, 2, 4, or 8");
     resize(w,h);
 }
 std::size_t Framebuffer::memoryUsageBytes() const noexcept {
@@ -38,13 +41,67 @@ std::size_t Framebuffer::memoryUsageBytes() const noexcept {
         if(amount>std::numeric_limits<std::size_t>::max()-bytes)bytes=std::numeric_limits<std::size_t>::max();
         else bytes+=amount;
     };
-    add(hdrPixels.capacity()*sizeof(Vec4));
-    add(pixels.capacity()*sizeof(Color));
-    add(depth.capacity()*sizeof(float));
+    const auto addArray=[&](std::size_t count,std::size_t elementSize) {
+        add(count>std::numeric_limits<std::size_t>::max()/elementSize?
+            std::numeric_limits<std::size_t>::max():count*elementSize);
+    };
+    addArray(hdrPixels.capacity(),sizeof(Vec4));
+    addArray(pixels.capacity(),sizeof(Color));
+    addArray(depth.capacity(),sizeof(float));
+    addArray(multisampleHDRPixels.capacity(),sizeof(Vec4));
+    addArray(multisamplePixels.capacity(),sizeof(Color));
+    addArray(multisampleDepth.capacity(),sizeof(float));
+    addArray(stencil.capacity(),sizeof(std::uint8_t));
+    return bytes;
+}
+std::size_t Framebuffer::estimateMemoryUsageBytes(int w,int h,FramebufferMode mode,unsigned samples) {
+    if(w<=0||h<=0)throw std::invalid_argument("framebuffer dimensions must be positive");
+    if(mode!=FramebufferMode::Compact&&mode!=FramebufferMode::HDR)
+        throw std::invalid_argument("invalid framebuffer mode");
+    if(samples!=1&&samples!=2&&samples!=4&&samples!=8)
+        throw std::invalid_argument("framebuffer sample count must be 1, 2, 4, or 8");
+    const auto widthSize=static_cast<std::size_t>(w),heightSize=static_cast<std::size_t>(h);
+    if(widthSize>std::numeric_limits<std::size_t>::max()/heightSize)
+        throw std::length_error("framebuffer dimensions exceed addressable memory");
+    const std::size_t count=widthSize*heightSize;
+    const std::size_t sampleCount=static_cast<std::size_t>(samples);
+    if(count>std::numeric_limits<std::size_t>::max()/sampleCount)
+        throw std::length_error("multisample framebuffer dimensions exceed addressable memory");
+    const std::size_t samplesTotal=count*sampleCount;
+    const bool hdr=mode==FramebufferMode::HDR;
+    if(count>std::vector<Color>{}.max_size()||count>std::vector<float>{}.max_size()||
+       count>std::vector<std::uint8_t>{}.max_size()||
+       (hdr&&count>std::vector<Vec4>{}.max_size()))
+        throw std::length_error("framebuffer dimensions exceed addressable memory");
+    if(samples>1&&((hdr&&samplesTotal>std::vector<Vec4>{}.max_size())||
+       (!hdr&&samplesTotal>std::vector<Color>{}.max_size())||
+       samplesTotal>std::vector<float>{}.max_size()))
+        throw std::length_error("multisample framebuffer dimensions exceed addressable memory");
+
+    std::size_t bytes=0;
+    const auto add=[&](std::size_t items,std::size_t itemSize) {
+        if(items>std::numeric_limits<std::size_t>::max()/itemSize)
+            throw std::length_error("framebuffer allocation size overflows addressable memory");
+        const std::size_t amount=items*itemSize;
+        if(amount>std::numeric_limits<std::size_t>::max()-bytes)
+            throw std::length_error("framebuffer allocation size overflows addressable memory");
+        bytes+=amount;
+    };
+    if(hdr)add(count,sizeof(Vec4));
+    add(count,sizeof(Color));
+    add(count,sizeof(float));
+    add(samplesTotal,sizeof(std::uint8_t));
+    if(samples>1) {
+        if(hdr)add(samplesTotal,sizeof(Vec4));
+        else add(samplesTotal,sizeof(Color));
+        add(samplesTotal,sizeof(float));
+    }
     return bytes;
 }
 void Framebuffer::resize(int w, int h) {
     if (w<=0 || h<=0) throw std::invalid_argument("framebuffer dimensions must be positive");
+    if(sampleCount!=1&&sampleCount!=2&&sampleCount!=4&&sampleCount!=8)
+        throw std::invalid_argument("invalid framebuffer sample count");
     const auto widthSize=static_cast<std::size_t>(w),heightSize=static_cast<std::size_t>(h);
     const std::vector<Color> colorStorage;
     const std::vector<float> depthStorage;
@@ -53,35 +110,77 @@ void Framebuffer::resize(int w, int h) {
     if(widthSize>maxPixels/heightSize)
         throw std::length_error("framebuffer dimensions exceed addressable memory");
     const std::size_t count=widthSize*heightSize;
+    if(count>std::vector<float>{}.max_size()/sampleCount||
+       (hasHDR()&&count>std::vector<Vec4>{}.max_size()/sampleCount)||
+         (!hasHDR()&&count>std::vector<Color>{}.max_size()/sampleCount)||
+         count>std::vector<std::uint8_t>{}.max_size()/sampleCount)
+        throw std::length_error("multisample framebuffer dimensions exceed addressable memory");
     std::vector<Vec4> nextHDR;
     if(hasHDR())nextHDR.assign(count,Vec4{0,0,0,1});
     std::vector<Color> nextPixels(count,Color{});
     std::vector<float> nextDepth(count,1.0f);
+    std::vector<Vec4> nextMultisampleHDR;
+    std::vector<Color> nextMultisamplePixels;
+    std::vector<float> nextMultisampleDepth;
+    std::vector<std::uint8_t> nextStencil;
+    if(sampleCount>1) {
+        const std::size_t sampleTotal=count*sampleCount;
+        if(hasHDR())nextMultisampleHDR.assign(sampleTotal,Vec4{0,0,0,1});
+        else nextMultisamplePixels.assign(sampleTotal,Color{});
+        nextMultisampleDepth.assign(sampleTotal,1.0f);
+    }
+    nextStencil.assign(count*sampleCount,0);
     hdrPixels.swap(nextHDR);
     pixels.swap(nextPixels);
     depth.swap(nextDepth);
+    multisampleHDRPixels.swap(nextMultisampleHDR);
+    multisamplePixels.swap(nextMultisamplePixels);
+    multisampleDepth.swap(nextMultisampleDepth);
+    stencil.swap(nextStencil);
     width=w;height=h;
 }
 void Framebuffer::clear(Color c, float depthValue) {
     clearHDR(c.toFloat(),depthValue);
+    clearStencil();
 }
 void Framebuffer::clearHDR(Vec4 color,float depthValue) {
     if(!finite(color)||color.w<0||color.w>1||!std::isfinite(depthValue)||depthValue<0||depthValue>1)
         throw std::invalid_argument("invalid framebuffer clear value");
-    if(hasHDR())std::fill(hdrPixels.begin(),hdrPixels.end(),color);
-    const Color output=Color::fromFloat(color);
-    std::fill(pixels.begin(),pixels.end(),output);
-    std::fill(depth.begin(),depth.end(),depthValue);
+    detail::clearFramebufferColor(*this,color,CpuBackendMode::Automatic);
+    const bool allowAvx2=cpuBackendSupportsAvx2();
+    aether_cpu_fill_f32_mode(depth.data(),depth.size(),depthValue,allowAvx2);
+    if(sampleCount>1) {
+        aether_cpu_fill_f32_mode(multisampleDepth.data(),multisampleDepth.size(),
+                                 depthValue,allowAvx2);
+    }
 }
 void Framebuffer::validate() const {
     if(width<=0||height<=0)throw std::invalid_argument("framebuffer dimensions must be positive");
-    const auto count=static_cast<std::size_t>(width)*height;
+    if(sampleCount!=1&&sampleCount!=2&&sampleCount!=4&&sampleCount!=8)
+        throw std::invalid_argument("invalid framebuffer sample count");
+    const auto widthSize=static_cast<std::size_t>(width),heightSize=static_cast<std::size_t>(height);
+    if(widthSize>std::numeric_limits<std::size_t>::max()/heightSize)
+        throw std::length_error("framebuffer dimensions exceed addressable memory");
+    const auto count=widthSize*heightSize;
+    if(count>std::numeric_limits<std::size_t>::max()/sampleCount)
+        throw std::length_error("multisample framebuffer dimensions exceed addressable memory");
     if((hasHDR()?hdrPixels.size()!=count:!hdrPixels.empty())||pixels.size()!=count||depth.size()!=count)
         throw std::invalid_argument("framebuffer storage does not match dimensions");
+    const auto sampleTotal=count*sampleCount;
+    if((sampleCount>1&&hasHDR()&&multisampleHDRPixels.size()!=sampleTotal)||
+       (sampleCount>1&&!hasHDR()&&multisamplePixels.size()!=sampleTotal)||
+       (sampleCount>1&&multisampleDepth.size()!=sampleTotal)||
+       (sampleCount==1&&(!multisampleHDRPixels.empty()||!multisamplePixels.empty()||!multisampleDepth.empty())))
+        throw std::invalid_argument("multisample framebuffer storage does not match dimensions");
+    if(stencil.size()!=sampleTotal)throw std::invalid_argument("stencil storage does not match dimensions");
     if(hasHDR())for(const Vec4 color:hdrPixels)
         if(!finite(color)||color.w<0||color.w>1)throw std::invalid_argument("framebuffer contains invalid HDR color");
     for(const float value:depth)
         if(!std::isfinite(value)||value<0||value>1)throw std::invalid_argument("framebuffer contains invalid depth");
+    if(hasHDR())for(const Vec4 color:multisampleHDRPixels)
+        if(!finite(color)||color.w<0||color.w>1)throw std::invalid_argument("multisample framebuffer contains invalid HDR color");
+    for(const float value:multisampleDepth)
+        if(!std::isfinite(value)||value<0||value>1)throw std::invalid_argument("multisample framebuffer contains invalid depth");
 }
 void Framebuffer::setHDRPixel(int x,int y,Vec4 color) {
     if(x<0||x>=width||y<0||y>=height)throw std::out_of_range("framebuffer pixel is outside bounds");
@@ -89,6 +188,67 @@ void Framebuffer::setHDRPixel(int x,int y,Vec4 color) {
     const auto index=static_cast<std::size_t>(y)*static_cast<std::size_t>(width)+static_cast<std::size_t>(x);
     if(hasHDR())hdrPixels[index]=color;
     pixels[index]=Color::fromFloat(color);
+    if(sampleCount>1)for(unsigned sample=0;sample<sampleCount;++sample) {
+        const std::size_t sampleIndex=index*sampleCount+sample;
+        if(hasHDR())multisampleHDRPixels[sampleIndex]=color;
+        else multisamplePixels[sampleIndex]=pixels[index];
+    }
+}
+Vec4 Framebuffer::sampleColorAt(std::size_t pixelIndex,unsigned sample) const {
+    if(pixelIndex>=pixels.size()||sample>=sampleCount)throw std::out_of_range("framebuffer sample is outside bounds");
+    const std::size_t index=pixelIndex*sampleCount+sample;
+    if(sampleCount>1)return hasHDR()?multisampleHDRPixels[index]:multisamplePixels[index].toFloat();
+    return hasHDR()?hdrPixels[pixelIndex]:pixels[pixelIndex].toFloat();
+}
+void Framebuffer::setSampleColor(std::size_t pixelIndex,unsigned sample,Vec4 color) {
+    if(pixelIndex>=pixels.size()||sample>=sampleCount)throw std::out_of_range("framebuffer sample is outside bounds");
+    if(!finite(color)||color.w<0||color.w>1)throw std::invalid_argument("invalid framebuffer sample color");
+    const std::size_t index=pixelIndex*sampleCount+sample;
+    if(sampleCount>1) {
+        if(hasHDR())multisampleHDRPixels[index]=color;
+        else multisamplePixels[index]=Color::fromFloat(color);
+        return;
+    }
+    if(hasHDR())hdrPixels[pixelIndex]=color;
+    pixels[pixelIndex]=Color::fromFloat(color);
+}
+float Framebuffer::sampleDepthAt(std::size_t pixelIndex,unsigned sample) const {
+    if(pixelIndex>=depth.size()||sample>=sampleCount)throw std::out_of_range("framebuffer sample is outside bounds");
+    return sampleCount>1?multisampleDepth[pixelIndex*sampleCount+sample]:depth[pixelIndex];
+}
+void Framebuffer::setSampleDepth(std::size_t pixelIndex,unsigned sample,float value) {
+    if(pixelIndex>=depth.size()||sample>=sampleCount)throw std::out_of_range("framebuffer sample is outside bounds");
+    if(!std::isfinite(value)||value<0||value>1)throw std::invalid_argument("invalid framebuffer sample depth");
+    if(sampleCount>1)multisampleDepth[pixelIndex*sampleCount+sample]=value;
+    else depth[pixelIndex]=value;
+}
+std::uint8_t Framebuffer::stencilAt(std::size_t pixelIndex,unsigned sample) const {
+    if(pixelIndex>=pixels.size()||sample>=sampleCount)throw std::out_of_range("framebuffer stencil sample is outside bounds");
+    return stencil[pixelIndex*sampleCount+sample];
+}
+void Framebuffer::setStencil(std::size_t pixelIndex,unsigned sample,std::uint8_t value) {
+    if(pixelIndex>=pixels.size()||sample>=sampleCount)throw std::out_of_range("framebuffer stencil sample is outside bounds");
+    stencil[pixelIndex*sampleCount+sample]=value;
+}
+void Framebuffer::clearStencil(std::uint8_t value) {
+    std::fill(stencil.begin(),stencil.end(),value);
+}
+void Framebuffer::resolveSamples() {
+    if(sampleCount==1)return;
+    const float reciprocal=1.0f/static_cast<float>(sampleCount);
+    for(std::size_t pixelIndex=0;pixelIndex<pixels.size();++pixelIndex) {
+        Vec4 color{};
+        float nearestDepth=1.0f;
+        for(unsigned sample=0;sample<sampleCount;++sample) {
+            const std::size_t sampleIndex=pixelIndex*sampleCount+sample;
+            color=color+(hasHDR()?multisampleHDRPixels[sampleIndex]:multisamplePixels[sampleIndex].toFloat());
+            nearestDepth=std::min(nearestDepth,multisampleDepth[sampleIndex]);
+        }
+        color=color*reciprocal;
+        if(hasHDR())hdrPixels[pixelIndex]=color;
+        pixels[pixelIndex]=Color::fromFloat(color);
+        depth[pixelIndex]=nearestDepth;
+    }
 }
 void Framebuffer::savePPM(const std::filesystem::path& path) const {
     std::ofstream out(path,std::ios::binary);
@@ -104,6 +264,10 @@ Texture::Texture(int w,int h,std::vector<Color> data):width(w),height(h),pixels(
 void Texture::validate() const {
     if(width<=0||height<=0||pixels.size()!=static_cast<std::size_t>(width)*height)
         throw std::invalid_argument("texture pixel count does not match dimensions");
+    if((filter!=Filter::Nearest&&filter!=Filter::Bilinear&&filter!=Filter::Trilinear&&filter!=Filter::Anisotropic)||
+       (addressU!=AddressMode::Repeat&&addressU!=AddressMode::Clamp&&addressU!=AddressMode::Mirror)||
+       (addressV!=AddressMode::Repeat&&addressV!=AddressMode::Clamp&&addressV!=AddressMode::Mirror))
+        throw std::invalid_argument("invalid texture sampler state");
     if(maxAnisotropy<1)throw std::invalid_argument("texture anisotropy must be at least one");
     int mipWidth=width,mipHeight=height;
     for(const auto& level:mipmaps) {
@@ -145,7 +309,18 @@ void Texture::generateMipmaps() {
         mipmaps.push_back(next);source=std::move(next);sourceWidth=nextWidth;sourceHeight=nextHeight;
     }
 }
+void SamplerState::validate() const {
+    if((filter!=Texture::Filter::Nearest&&filter!=Texture::Filter::Bilinear&&
+        filter!=Texture::Filter::Trilinear&&filter!=Texture::Filter::Anisotropic)||
+       (addressU!=Texture::AddressMode::Repeat&&addressU!=Texture::AddressMode::Clamp&&addressU!=Texture::AddressMode::Mirror)||
+       (addressV!=Texture::AddressMode::Repeat&&addressV!=Texture::AddressMode::Clamp&&addressV!=Texture::AddressMode::Mirror)||
+       maxAnisotropy<1||maxAnisotropy>16)
+        throw std::invalid_argument("invalid sampler state");
+}
 Color Texture::sample(Vec2 uv,float lod,Vec2 uvDx,Vec2 uvDy) const {
+    return sample(uv,lod,uvDx,uvDy,SamplerState{filter,addressU,addressV,std::clamp(maxAnisotropy,1,16)});
+}
+Color Texture::sample(Vec2 uv,float lod,Vec2 uvDx,Vec2 uvDy,const SamplerState& sampler) const {
     if(!finite(uv))throw std::invalid_argument("texture coordinates must be finite");
     if (width<=0 || height<=0) return {255,255,255,255};
     if(!std::isfinite(lod)||!finite(uvDx)||!finite(uvDy))throw std::invalid_argument("texture LOD and derivatives must be finite");
@@ -162,10 +337,10 @@ Color Texture::sample(Vec2 uv,float lod,Vec2 uvDx,Vec2 uvDy) const {
             if(mode==AddressMode::Repeat)return fraction;
             return std::fmod(std::abs(tile),2.0f)>=1.0f?1.0f-fraction:fraction;
         };
-        coord={normalize(coord.x,addressU),normalize(coord.y,addressV)};
+        coord={normalize(coord.x,sampler.addressU),normalize(coord.y,sampler.addressV)};
         int w=width,h=height;const std::vector<Color>* data=&pixels;
         for(int i=0;i<level&&i<static_cast<int>(mipmaps.size());++i){w=std::max(1,w/2);h=std::max(1,h/2);data=&mipmaps[static_cast<std::size_t>(i)];}
-        auto texel=[&](int x,int y){return (*data)[static_cast<std::size_t>(addressed(y,h,addressV))*w+addressed(x,w,addressU)].toFloat();};
+        auto texel=[&](int x,int y){return (*data)[static_cast<std::size_t>(addressed(y,h,sampler.addressV))*w+addressed(x,w,sampler.addressU)].toFloat();};
         if(!bilinear){const float u=coord.x*w,v=coord.y*h;return texel(static_cast<int>(std::floor(u)),static_cast<int>(std::floor(v)));}
         const float fx=coord.x*w-0.5f,fy=coord.y*h-0.5f;
         const int x=static_cast<int>(std::floor(fx)),y=static_cast<int>(std::floor(fy));
@@ -174,15 +349,15 @@ Color Texture::sample(Vec2 uv,float lod,Vec2 uvDx,Vec2 uvDy) const {
                (texel(x,y+1)*(1-tx)+texel(x+1,y+1)*tx)*ty;
     };
     auto quantize=[](Vec4 c){return Color::fromFloat(c);};
-    if(filter==Filter::Nearest)return quantize(levelSample(0,uv,false));
-    if(filter==Filter::Bilinear)return quantize(levelSample(0,uv,true));
-    if(filter==Filter::Anisotropic) {
+    if(sampler.filter==Filter::Nearest)return quantize(levelSample(0,uv,false));
+    if(sampler.filter==Filter::Bilinear)return quantize(levelSample(0,uv,true));
+    if(sampler.filter==Filter::Anisotropic) {
         const float dx=std::sqrt(uvDx.x*uvDx.x*width*width+uvDx.y*uvDx.y*height*height);
         const float dy=std::sqrt(uvDy.x*uvDy.x*width*width+uvDy.y*uvDy.y*height*height);
         if(!std::isfinite(dx)||!std::isfinite(dy))throw std::invalid_argument("texture footprint is too large");
         const Vec2 major=dx>=dy?uvDx:uvDy;
         const float majorFootprint=std::max(dx,dy),minorFootprint=std::max(1.0f,std::min(dx,dy));
-        const int taps=std::clamp(static_cast<int>(std::ceil(majorFootprint/minorFootprint)),1,std::clamp(maxAnisotropy,1,16));
+        const int taps=std::clamp(static_cast<int>(std::ceil(majorFootprint/minorFootprint)),1,sampler.maxAnisotropy);
         const float anisoLod=aether::clamp(std::log2(std::max(minorFootprint,majorFootprint/taps)),
                                            0,static_cast<float>(mipmaps.size()));
         const int lower=static_cast<int>(std::floor(anisoLod));

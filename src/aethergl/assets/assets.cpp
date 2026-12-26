@@ -32,6 +32,47 @@ extern "C" {
 
 namespace aethergl {
 namespace {
+constexpr std::uintmax_t maxAssetInputBytes=256ull*1024*1024;
+constexpr std::size_t maxImageDimension=16'384;
+constexpr std::size_t maxImagePixels=16'000'000;
+constexpr std::size_t maxAssetDecodedPixels=16'000'000;
+constexpr std::size_t maxMeshVertices=4'000'000;
+constexpr std::size_t maxMeshFaces=4'000'000;
+constexpr std::size_t maxMaterials=100'000;
+
+struct AssetBudget {
+    std::uintmax_t inputBytes=0;
+    std::size_t decodedPixels=0;
+    void consumeInput(std::uintmax_t bytes,const char* kind,const std::filesystem::path& path) {
+        if(inputBytes>maxAssetInputBytes||bytes>maxAssetInputBytes-inputBytes)
+            throw std::length_error(std::string(kind)+" exceeds the 256 MiB aggregate input limit: "+path.string());
+        inputBytes+=bytes;
+    }
+    void reserveImage(std::size_t pixels) {
+        if(decodedPixels>maxAssetDecodedPixels||pixels>maxAssetDecodedPixels-decodedPixels)
+            throw std::length_error("asset decoded image data exceeds the 16-megapixel aggregate limit");
+        decodedPixels+=pixels;
+    }
+};
+
+void checkInputSize(const std::filesystem::path& path,const char* kind,AssetBudget& budget) {
+    std::error_code error;
+    const auto size=std::filesystem::file_size(path,error);
+    if(error)
+        throw std::runtime_error(std::string("cannot determine ")+kind+" size: "+path.string());
+    budget.consumeInput(size,kind,path);
+}
+
+std::size_t checkImageSize(std::uint64_t width,std::uint64_t height,const std::string& filename) {
+    if(width==0||height==0||width>maxImageDimension||height>maxImageDimension||
+       width>std::numeric_limits<std::size_t>::max()/height)
+        throw std::length_error("invalid or oversized image dimensions: "+filename);
+    const auto pixels=static_cast<std::size_t>(width*height);
+    if(pixels>maxImagePixels||pixels>std::numeric_limits<std::size_t>::max()/sizeof(Color))
+        throw std::length_error("image exceeds the 16-megapixel decoded pixel limit: "+filename);
+    return pixels;
+}
+
 std::vector<std::string> tokens(std::string line) {
     if (const auto hash=line.find('#'); hash!=std::string::npos) line.resize(hash);
     std::istringstream input(line);
@@ -81,7 +122,8 @@ template<class T> struct ComRelease {
     T* operator->() const{return pointer;}
 };
 
-Texture loadWicTexture(const std::filesystem::path& path) {
+Texture loadWicTexture(const std::filesystem::path& path,AssetBudget& budget) {
+    checkInputSize(path,"image",budget);
     const HRESULT init=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
     if(FAILED(init)&&init!=RPC_E_CHANGED_MODE)throw std::runtime_error("could not initialize Windows image decoder");
     struct Uninitialize { bool active;~Uninitialize(){if(active)CoUninitialize();} } uninitialize{SUCCEEDED(init)};
@@ -98,9 +140,10 @@ Texture loadWicTexture(const std::filesystem::path& path) {
     if(FAILED(hr))throw std::runtime_error("could not read PNG/JPEG frame: "+path.string());
     UINT width=0,height=0;
     hr=frame->GetSize(&width,&height);
-    if(FAILED(hr)||width==0||height==0||width>static_cast<UINT>(std::numeric_limits<int>::max())||
-       height>static_cast<UINT>(std::numeric_limits<int>::max()))
+    if(FAILED(hr)||width==0||height==0)
         throw std::runtime_error("invalid PNG/JPEG dimensions: "+path.string());
+    const auto pixelCount=checkImageSize(width,height,path.string());
+    budget.reserveImage(pixelCount);
     const std::uint64_t stride64=static_cast<std::uint64_t>(width)*4;
     const std::uint64_t bytes64=stride64*height;
     if(stride64>std::numeric_limits<UINT>::max()||bytes64>std::numeric_limits<UINT>::max())
@@ -114,7 +157,7 @@ Texture loadWicTexture(const std::filesystem::path& path) {
     std::vector<std::uint8_t> bytes(static_cast<std::size_t>(bytes64));
     hr=converter->CopyPixels(nullptr,static_cast<UINT>(stride64),static_cast<UINT>(bytes64),bytes.data());
     if(FAILED(hr))throw std::runtime_error("could not decode PNG/JPEG pixels: "+path.string());
-    std::vector<Color> pixels(static_cast<std::size_t>(width)*height);
+    std::vector<Color> pixels(pixelCount);
     for(std::size_t i=0;i<pixels.size();++i)
         pixels[i]={bytes[i*4],bytes[i*4+1],bytes[i*4+2],bytes[i*4+3]};
     return Texture(static_cast<int>(width),static_cast<int>(height),std::move(pixels));
@@ -127,25 +170,23 @@ struct PngImageGuard {
     ~PngImageGuard(){png_image_free(&image);}
 };
 
-Texture loadPngTexture(const std::filesystem::path& path) {
+Texture loadPngTexture(const std::filesystem::path& path,AssetBudget& budget) {
+    checkInputSize(path,"PNG image",budget);
     PngImageGuard guard;
     auto& image=guard.image;
     image.version=PNG_IMAGE_VERSION;
     const std::string filename=path.string();
     if(!png_image_begin_read_from_file(&image,filename.c_str()))
         throw std::runtime_error("could not open PNG texture: "+filename+": "+image.message);
-    if(image.width==0||image.height==0||image.width>static_cast<png_uint_32>(std::numeric_limits<int>::max())||
-       image.height>static_cast<png_uint_32>(std::numeric_limits<int>::max()))
-        throw std::runtime_error("invalid PNG dimensions: "+filename);
+    const std::size_t count=checkImageSize(image.width,image.height,filename);
+    budget.reserveImage(count);
     const std::size_t width=image.width,height=image.height;
-    if(width>std::numeric_limits<std::size_t>::max()/height||
-       width*height>std::numeric_limits<std::size_t>::max()/sizeof(Color))
-        throw std::runtime_error("PNG texture is too large: "+filename);
     image.format=PNG_FORMAT_RGBA;
-    std::vector<std::uint8_t> bytes(PNG_IMAGE_SIZE(image));
+    if(count>std::numeric_limits<std::size_t>::max()/4)
+        throw std::length_error("PNG texture is too large: "+filename);
+    std::vector<std::uint8_t> bytes(count*4);
     if(!png_image_finish_read(&image,nullptr,bytes.data(),0,nullptr))
         throw std::runtime_error("could not decode PNG texture: "+filename+": "+image.message);
-    const std::size_t count=width*height;
     std::vector<Color> pixels(count);
     for(std::size_t i=0;i<count;++i)
         pixels[i]={bytes[i*4],bytes[i*4+1],bytes[i*4+2],bytes[i*4+3]};
@@ -168,8 +209,9 @@ void jpegFailure(j_common_ptr decoder) {
     longjmp(state->jump,1);
 }
 
-Texture loadJpegTexture(const std::filesystem::path& path) {
+Texture loadJpegTexture(const std::filesystem::path& path,AssetBudget& budget) {
     const std::string filename=path.string();
+    checkInputSize(path,"JPEG image",budget);
     std::FILE* file=std::fopen(filename.c_str(),"rb");
     if(!file)throw std::runtime_error("could not open JPEG texture: "+filename);
     auto state=std::make_unique<JpegErrorState>();
@@ -186,11 +228,12 @@ Texture loadJpegTexture(const std::filesystem::path& path) {
     jpeg_create_decompress(decoder.get());
     jpeg_stdio_src(decoder.get(),file);
     jpeg_read_header(decoder.get(),TRUE);
+    std::size_t pixelCount=0;
+    try { pixelCount=checkImageSize(decoder->image_width,decoder->image_height,filename);budget.reserveImage(pixelCount); }
+    catch(...) { jpeg_destroy_decompress(decoder.get());state->created=false;std::fclose(file);throw; }
     decoder->out_color_space=JCS_RGB;
     jpeg_start_decompress(decoder.get());
-    if(decoder->output_width==0||decoder->output_height==0||
-       decoder->output_width>static_cast<JDIMENSION>(std::numeric_limits<int>::max())||
-       decoder->output_height>static_cast<JDIMENSION>(std::numeric_limits<int>::max())||
+    if(decoder->output_width!=decoder->image_width||decoder->output_height!=decoder->image_height||
        decoder->output_components!=3) {
         jpeg_destroy_decompress(decoder.get());state->created=false;std::fclose(file);
         throw std::runtime_error("invalid JPEG dimensions or pixel format: "+filename);
@@ -224,7 +267,7 @@ Texture loadJpegTexture(const std::filesystem::path& path) {
     std::fclose(file);
     std::unique_ptr<unsigned char,decltype(&std::free)> bytes(state->pixels,&std::free);
     state->pixels=nullptr;
-    std::vector<Color> pixels(width*height);
+    std::vector<Color> pixels(pixelCount);
     for(std::size_t i=0;i<pixels.size();++i)
         pixels[i]={bytes.get()[i*3],bytes.get()[i*3+1],bytes.get()[i*3+2],255};
     return Texture(static_cast<int>(width),static_cast<int>(height),std::move(pixels));
@@ -233,75 +276,96 @@ Texture loadJpegTexture(const std::filesystem::path& path) {
 
 } // namespace
 
-Texture loadTexture(const std::filesystem::path& path) {
+namespace {
+Texture loadTextureWithBudget(const std::filesystem::path& path,AssetBudget& budget) {
     std::string extension=path.extension().string();
     std::transform(extension.begin(),extension.end(),extension.begin(),[](unsigned char c){return static_cast<char>(std::tolower(c));});
     if(extension==".png") {
 #ifdef _WIN32
-        return loadWicTexture(path);
+        return loadWicTexture(path,budget);
 #elif defined(AETHERGL_HAS_PNG)
-        return loadPngTexture(path);
+        return loadPngTexture(path,budget);
 #else
         throw std::runtime_error("PNG loading needs libpng development files at build time");
 #endif
     }
     if(extension==".jpg"||extension==".jpeg") {
 #ifdef _WIN32
-        return loadWicTexture(path);
+        return loadWicTexture(path,budget);
 #elif defined(AETHERGL_HAS_JPEG)
-        return loadJpegTexture(path);
+        return loadJpegTexture(path,budget);
 #else
         throw std::runtime_error("JPEG loading needs libjpeg development files at build time");
 #endif
     }
     std::ifstream in(path,std::ios::binary);if(!in)throw std::runtime_error("cannot open texture: "+path.string());
+    checkInputSize(path,"texture",budget);
     const std::string magic=readPpmToken(in);
     if(magic!="P6"&&magic!="P3")throw std::runtime_error("unsupported texture format; PPM is always available, PNG/JPEG depend on platform decoder support");
     const int width=std::stoi(readPpmToken(in));
     const int height=std::stoi(readPpmToken(in));
     const int maxValue=std::stoi(readPpmToken(in));
     if(width<=0||height<=0||maxValue<=0||maxValue>255)throw std::runtime_error("invalid PPM texture header");
-    std::vector<Color> data(static_cast<std::size_t>(width)*height);
+    const auto pixelCount=checkImageSize(static_cast<std::uint64_t>(width),static_cast<std::uint64_t>(height),path.string());
+    budget.reserveImage(pixelCount);
+    std::vector<Color> data(pixelCount);
     if(magic=="P6")for(auto& c:data){unsigned char rgb[3]{};in.read(reinterpret_cast<char*>(rgb),3);if(!in)throw std::runtime_error("truncated PPM image");c={static_cast<std::uint8_t>(rgb[0]*255/maxValue),static_cast<std::uint8_t>(rgb[1]*255/maxValue),static_cast<std::uint8_t>(rgb[2]*255/maxValue),255};}
-    else for(auto& c:data){int r,g,b;if(!(in>>r>>g>>b))throw std::runtime_error("truncated PPM image");c={static_cast<std::uint8_t>(r*255/maxValue),static_cast<std::uint8_t>(g*255/maxValue),static_cast<std::uint8_t>(b*255/maxValue),255};}
+    else for(auto& c:data){int r,g,b;if(!(in>>r>>g>>b))throw std::runtime_error("truncated PPM image");if(r<0||r>maxValue||g<0||g>maxValue||b<0||b>maxValue)throw std::runtime_error("PPM channel out of range");c={static_cast<std::uint8_t>(static_cast<std::int64_t>(r)*255/maxValue),static_cast<std::uint8_t>(static_cast<std::int64_t>(g)*255/maxValue),static_cast<std::uint8_t>(static_cast<std::int64_t>(b)*255/maxValue),255};}
     return Texture(width,height,std::move(data));
 }
 
-std::map<std::string,Material> loadMTL(const std::filesystem::path& path) {
+std::map<std::string,Material> loadMTLWithBudget(const std::filesystem::path& path,AssetBudget& budget) {
     std::ifstream in(path);if(!in)throw std::runtime_error("cannot open material library: "+path.string());
+    checkInputSize(path,"MTL file",budget);
     std::map<std::string,Material> result;Material current;std::string name,line;int lineNumber=0;
-    auto finish=[&]{if(!name.empty())result[name]=current;};
+    auto finish=[&]{if(!name.empty()){if(result.find(name)==result.end()&&result.size()>=maxMaterials)throw std::length_error("MTL material count exceeds the 100000 material limit: "+path.string());result[name]=current;}};
     while(std::getline(in,line)){++lineNumber;auto t=tokens(line);if(t.empty())continue;
         if(t[0]=="newmtl"){finish();name.clear();for(std::size_t i=1;i<t.size();++i){if(i>1)name+=' ';name+=t[i];}current=Material{};}
         else if((t[0]=="Kd"||t[0]=="Ks"||t[0]=="Ke"||t[0]=="Ka")&&t.size()>=4){Vec3 v{parseFloat(t[1],path,lineNumber),parseFloat(t[2],path,lineNumber),parseFloat(t[3],path,lineNumber)};
             if(t[0]=="Kd")current.color={v.x,v.y,v.z,current.color.w};else if(t[0]=="Ks")current.specular=v;else if(t[0]=="Ke")current.emissive=v;else current.ambient=(v.x+v.y+v.z)/3.0f;}
         else if((t[0]=="Ns"||t[0]=="Pr"||t[0]=="Pm"||t[0]=="d"||t[0]=="Tr")&&t.size()>1){float v=parseFloat(t[1],path,lineNumber);if(t[0]=="Ns")current.shininess=std::max(1.0f,v);else if(t[0]=="Pr")current.roughness=aether::clamp(v,0.04f,1.0f);else if(t[0]=="Pm")current.metallic=aether::clamp(v,0.0f,1.0f);else {current.color.w=aether::clamp(t[0]=="Tr"?1-v:v,0.0f,1.0f);if(current.color.w<0.999f)current.alphaMode=AlphaMode::Blend;}}
-        else if(t[0]=="map_Kd"&&t.size()>1){current.texturePath=path.parent_path()/t.back();current.texture=std::make_shared<Texture>(loadTexture(current.texturePath));}
-        else if(t[0]=="map_Ke"&&t.size()>1)current.emissionTexture=std::make_shared<Texture>(loadTexture(path.parent_path()/t.back()));
-        else if((t[0]=="map_Bump"||t[0]=="bump"||t[0]=="norm")&&t.size()>1){current.normalTexture=std::make_shared<Texture>(loadTexture(path.parent_path()/t.back()));current.normalTexture->colorSpace=Texture::ColorSpace::Linear;current.normalTexture->generateMipmaps();}
+        else if(t[0]=="map_Kd"&&t.size()>1){current.texturePath=path.parent_path()/t.back();current.texture=std::make_shared<Texture>(loadTextureWithBudget(current.texturePath,budget));}
+        else if(t[0]=="map_Ke"&&t.size()>1)current.emissionTexture=std::make_shared<Texture>(loadTextureWithBudget(path.parent_path()/t.back(),budget));
+        else if((t[0]=="map_Bump"||t[0]=="bump"||t[0]=="norm")&&t.size()>1){current.normalTexture=std::make_shared<Texture>(loadTextureWithBudget(path.parent_path()/t.back(),budget));current.normalTexture->colorSpace=Texture::ColorSpace::Linear;current.normalTexture->generateMipmaps();}
     }
     finish();return result;
+}
+} // namespace
+
+Texture loadTexture(const std::filesystem::path& path) {
+    AssetBudget budget;
+    return loadTextureWithBudget(path,budget);
+}
+
+std::map<std::string,Material> loadMTL(const std::filesystem::path& path) {
+    AssetBudget budget;
+    return loadMTLWithBudget(path,budget);
 }
 
 Mesh loadOBJ(const std::filesystem::path& path) {
     std::ifstream in(path);if(!in)throw std::runtime_error("cannot open OBJ: "+path.string());
+    AssetBudget budget;
+    checkInputSize(path,"OBJ file",budget);
     std::vector<Vec3> sourcePositions,sourceNormals;std::vector<Vec2> sourceUVs;
     Mesh mesh;std::vector<std::filesystem::path> libraries;std::string activeMaterial,line;int lineNumber=0;
-    auto resolve=[&](const std::string& text,std::size_t count){int index=std::stoi(text);int actual=index>0?index-1:static_cast<int>(count)+index;if(actual<0||actual>=static_cast<int>(count))throw std::runtime_error(path.string()+":"+std::to_string(lineNumber)+": OBJ index out of bounds");return static_cast<std::size_t>(actual);};
+    auto resolve=[&](const std::string& text,std::size_t count){int index=std::stoi(text);const auto actual=index>0?static_cast<std::int64_t>(index)-1:static_cast<std::int64_t>(count)+index;if(actual<0||static_cast<std::uint64_t>(actual)>=count)throw std::runtime_error(path.string()+":"+std::to_string(lineNumber)+": OBJ index out of bounds");return static_cast<std::size_t>(actual);};
     while(std::getline(in,line)){++lineNumber;auto t=tokens(line);if(t.empty())continue;
         try {
-            if(t[0]=="v"&&t.size()>=4)sourcePositions.emplace_back(parseFloat(t[1],path,lineNumber),parseFloat(t[2],path,lineNumber),parseFloat(t[3],path,lineNumber));
-            else if(t[0]=="vt"&&t.size()>=3)sourceUVs.emplace_back(parseFloat(t[1],path,lineNumber),1-parseFloat(t[2],path,lineNumber));
-            else if(t[0]=="vn"&&t.size()>=4)sourceNormals.emplace_back(parseFloat(t[1],path,lineNumber),parseFloat(t[2],path,lineNumber),parseFloat(t[3],path,lineNumber));
-            else if(t[0]=="mtllib"&&t.size()>1)for(std::size_t i=1;i<t.size();++i)libraries.push_back(path.parent_path()/t[i]);
+            if(t[0]=="v"&&t.size()>=4){if(sourcePositions.size()>=maxMeshVertices)throw std::length_error("OBJ source vertex count exceeds the 4000000 vertex limit");sourcePositions.emplace_back(parseFloat(t[1],path,lineNumber),parseFloat(t[2],path,lineNumber),parseFloat(t[3],path,lineNumber));}
+            else if(t[0]=="vt"&&t.size()>=3){if(sourceUVs.size()>=maxMeshVertices)throw std::length_error("OBJ texture-coordinate count exceeds the 4000000 vertex limit");sourceUVs.emplace_back(parseFloat(t[1],path,lineNumber),1-parseFloat(t[2],path,lineNumber));}
+            else if(t[0]=="vn"&&t.size()>=4){if(sourceNormals.size()>=maxMeshVertices)throw std::length_error("OBJ normal count exceeds the 4000000 vertex limit");sourceNormals.emplace_back(parseFloat(t[1],path,lineNumber),parseFloat(t[2],path,lineNumber),parseFloat(t[3],path,lineNumber));}
+            else if(t[0]=="mtllib"&&t.size()>1)for(std::size_t i=1;i<t.size();++i){if(libraries.size()>=maxMaterials)throw std::length_error("OBJ material-library count exceeds the 100000 library limit");libraries.push_back(path.parent_path()/t[i]);}
             else if(t[0]=="usemtl"&&t.size()>1){activeMaterial.clear();for(std::size_t i=1;i<t.size();++i){if(i>1)activeMaterial+=' ';activeMaterial+=t[i];}}
             else if(t[0]=="f"&&t.size()>=4){
                 struct Corner { std::size_t p; std::optional<std::size_t> uv,n; };
                 std::vector<Corner> corners;
                 for(std::size_t i=1;i<t.size();++i){std::stringstream part(t[i]);std::string p,u,n;std::getline(part,p,'/');std::getline(part,u,'/');std::getline(part,n,'/');
                     Corner corner{resolve(p,sourcePositions.size()),std::nullopt,std::nullopt};
-                    if(!u.empty())corner.uv=resolve(u,sourceUVs.size());if(!n.empty())corner.n=resolve(n,sourceNormals.size());corners.push_back(corner);
+                    if(!u.empty())corner.uv=resolve(u,sourceUVs.size());if(!n.empty())corner.n=resolve(n,sourceNormals.size());if(corners.size()>=maxMeshVertices)throw std::length_error("OBJ face exceeds the 4000000 vertex limit");corners.push_back(corner);
                 }
+                if(corners.size()>maxMeshVertices-mesh.positions.size())throw std::length_error("OBJ mesh vertex count exceeds the 4000000 vertex limit");
+                const std::size_t newFaces=corners.size()-2;
+                if(newFaces>maxMeshFaces-mesh.triangles.size())throw std::length_error("OBJ triangulated face count exceeds the 4000000 face limit");
                 const Vec3 flat=aether::normalized(aether::cross(sourcePositions[corners[1].p]-sourcePositions[corners[0].p],sourcePositions[corners[2].p]-sourcePositions[corners[0].p]));
                 std::vector<std::uint32_t> face;
                 for(const Corner& corner:corners){face.push_back(static_cast<std::uint32_t>(mesh.positions.size()));
@@ -313,7 +377,7 @@ Mesh loadOBJ(const std::filesystem::path& path) {
         } catch(const std::exception& e){throw std::runtime_error(path.string()+":"+std::to_string(lineNumber)+": "+e.what());}
     }
     if(mesh.triangles.empty())throw std::runtime_error("OBJ contains no triangle faces: "+path.string());
-    for(const auto& library:libraries){auto materials=loadMTL(library);mesh.materials.insert(materials.begin(),materials.end());}
+    for(const auto& library:libraries){auto materials=loadMTLWithBudget(library,budget);for(auto& [name,material]:materials){if(mesh.materials.find(name)==mesh.materials.end()&&mesh.materials.size()>=maxMaterials)throw std::length_error("OBJ material count exceeds the 100000 material limit: "+path.string());mesh.materials.emplace(std::move(name),std::move(material));}}
     return mesh;
 }
 

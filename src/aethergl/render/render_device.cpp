@@ -1,5 +1,7 @@
 #include "render_device.hpp"
+#include "../cpu/cpu_backend.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
 #include <thread>
@@ -14,6 +16,11 @@
 #endif
 
 namespace aethergl {
+bool cpuBackendSupportsAvx2() noexcept {
+    static const bool available=aether_cpu_backend_has_avx2()!=0;
+    return available;
+}
+
 namespace {
 Framebuffer& requireFramebuffer(const std::shared_ptr<Framebuffer>& framebuffer) {
     if(!framebuffer)throw std::invalid_argument("renderer needs a live render target");
@@ -54,6 +61,12 @@ RenderDevice::RenderDevice(RenderDeviceOptions options)
     :token(std::make_shared<DeviceToken>()),diagnostics(std::make_shared<RenderDebug>()),
      deviceOptions(options),resourceManager(diagnostics) {
     if(deviceOptions.defaultWorkerCount>16)throw std::invalid_argument("render device worker count cannot exceed 16");
+    if(deviceOptions.cpuBackendMode!=CpuBackendMode::Automatic&&
+       deviceOptions.cpuBackendMode!=CpuBackendMode::Scalar)
+        throw std::invalid_argument("invalid CPU backend mode");
+    if(deviceOptions.sampleCount!=1&&deviceOptions.sampleCount!=2&&
+       deviceOptions.sampleCount!=4&&deviceOptions.sampleCount!=8)
+        throw std::invalid_argument("render device sample count must be 1, 2, 4, or 8");
     diagnostics->info("device","CPU render device initialized");
     constexpr std::uint64_t minimumMemory=4ull*1024ull*1024ull*1024ull;
     const unsigned int logicalCores=std::thread::hardware_concurrency();
@@ -77,7 +90,9 @@ RenderDevice::~RenderDevice(){shutdown();}
 bool RenderDevice::active() const{return token->active.load();}
 void RenderDevice::shutdown() {
     if(!token->active.exchange(false))return;
-    resourceManager.clear();shaderSystem.clear();targets.clear();
+    resourceManager.clear();shaderSystem.clear();
+    for(auto& [name,target]:targets){(void)name;releaseTargetMemory(target);}
+    targets.clear();
     diagnostics->info("device","CPU render device shut down");
 }
 std::shared_ptr<RenderTarget> RenderDevice::createTarget(std::string name,int width,int height) {
@@ -88,10 +103,39 @@ std::shared_ptr<RenderTarget> RenderDevice::createTarget(std::string name,int wi
        static_cast<std::uint64_t>(width)*static_cast<std::uint64_t>(height)>deviceOptions.maxTargetPixels)
         throw std::length_error("render target exceeds the configured pixel limit");
     try {
+        const std::size_t estimatedBytes=Framebuffer::estimateMemoryUsageBytes(
+            width,height,deviceOptions.framebufferMode,deviceOptions.sampleCount);
+        std::unique_lock memoryLock(targetMemoryMutex);
+        if(estimatedBytes>std::numeric_limits<std::uint64_t>::max()-currentTargetMemoryBytes||
+           (deviceOptions.maxTargetMemoryBytes&&
+            (currentTargetMemoryBytes>deviceOptions.maxTargetMemoryBytes||
+             estimatedBytes>deviceOptions.maxTargetMemoryBytes-currentTargetMemoryBytes)))
+            throw std::length_error("render target exceeds the configured memory budget");
+        const std::uint64_t peakBytes=currentTargetMemoryBytes+estimatedBytes;
         auto created=std::make_shared<RenderTarget>();
         created->name=std::move(name);
-        created->framebuffer=std::make_shared<Framebuffer>(width,height,deviceOptions.framebufferMode);
-        targets.emplace(created->name,created);
+        created->framebuffer=std::make_shared<Framebuffer>(width,height,deviceOptions.framebufferMode,
+                                   deviceOptions.sampleCount);
+        created->createImageViews();
+        created->resizeHandler=[this,weakTarget=std::weak_ptr<RenderTarget>(created)](int newWidth,int newHeight) {
+            const auto liveTarget=weakTarget.lock();
+            if(!liveTarget)throw std::runtime_error("cannot resize an expired render target");
+            resizeTarget(*liveTarget,newWidth,newHeight);
+        };
+        const auto actualBytes=created->framebuffer->memoryUsageBytes();
+        const auto [usageEntry,usageInserted]=targetMemory.emplace(created->framebuffer.get(),actualBytes);
+        (void)usageEntry;
+        if(!usageInserted)throw std::logic_error("render target framebuffer is already accounted");
+        try {
+            if(!targets.emplace(created->name,created).second)
+                throw std::invalid_argument("render target already exists: "+created->name);
+        } catch(...) {
+            targetMemory.erase(created->framebuffer.get());
+            throw;
+        }
+        currentTargetMemoryBytes+=actualBytes;
+        peakTargetMemoryBytes=std::max(peakTargetMemoryBytes,peakBytes);
+        memoryLock.unlock();
         diagnostics->info("target","created "+created->name+" ("+std::to_string(width)+"x"+std::to_string(height)+")");
         return created;
     } catch(const std::exception& error) {
@@ -104,9 +148,61 @@ std::shared_ptr<RenderTarget> RenderDevice::target(const std::string& name) cons
 }
 bool RenderDevice::destroyTarget(const std::string& name) {
     if(!active())return false;
-    const auto erased=targets.erase(name);
-    if(erased)diagnostics->info("target","destroyed "+name);
-    return erased!=0;
+    const auto found=targets.find(name);
+    if(found==targets.end())return false;
+    releaseTargetMemory(found->second);
+    targets.erase(found);
+    diagnostics->info("target","destroyed "+name);
+    return true;
+}
+
+void RenderDevice::resizeTarget(RenderTarget& target,int width,int height) {
+    if(!active())throw std::runtime_error("cannot resize a render target on a shut down device");
+    if(!target.framebuffer)throw std::invalid_argument("render target needs a framebuffer");
+    if(width>0&&height>0&&deviceOptions.maxTargetPixels&&
+       static_cast<std::uint64_t>(width)*static_cast<std::uint64_t>(height)>deviceOptions.maxTargetPixels)
+        throw std::length_error("render target exceeds the configured pixel limit");
+    const std::size_t estimatedBytes=Framebuffer::estimateMemoryUsageBytes(
+        width,height,target.framebuffer->mode(),target.framebuffer->sampleCount);
+    std::lock_guard memoryLock(targetMemoryMutex);
+    const auto entry=targetMemory.find(target.framebuffer.get());
+    if(entry==targetMemory.end()) {
+        target.framebuffer->resize(width,height);
+        return;
+    }
+    const std::uint64_t currentWithoutTarget=currentTargetMemoryBytes-entry->second;
+    if(estimatedBytes>std::numeric_limits<std::uint64_t>::max()-currentWithoutTarget)
+        throw std::length_error("render target memory accounting overflows");
+    if(deviceOptions.maxTargetMemoryBytes&&
+       (currentWithoutTarget>deviceOptions.maxTargetMemoryBytes||
+        estimatedBytes>deviceOptions.maxTargetMemoryBytes-currentWithoutTarget))
+        throw std::length_error("render target resize exceeds the configured memory budget");
+    const std::uint64_t peakBytes=currentWithoutTarget+estimatedBytes;
+    target.framebuffer->resize(width,height);
+    const std::size_t actualBytes=target.framebuffer->memoryUsageBytes();
+    currentTargetMemoryBytes=currentTargetMemoryBytes-entry->second+actualBytes;
+    entry->second=actualBytes;
+    peakTargetMemoryBytes=std::max(peakTargetMemoryBytes,peakBytes);
+}
+
+void RenderDevice::releaseTargetMemory(const std::shared_ptr<RenderTarget>& target) {
+    if(!target)return;
+    target->resizeHandler={};
+    if(!target->framebuffer)return;
+    std::lock_guard memoryLock(targetMemoryMutex);
+    const auto entry=targetMemory.find(target->framebuffer.get());
+    if(entry==targetMemory.end())return;
+    currentTargetMemoryBytes-=entry->second;
+    targetMemory.erase(entry);
+}
+
+std::uint64_t RenderDevice::targetMemoryUsageBytes() const {
+    std::lock_guard memoryLock(targetMemoryMutex);
+    return currentTargetMemoryBytes;
+}
+std::uint64_t RenderDevice::peakTargetMemoryUsageBytes() const {
+    std::lock_guard memoryLock(targetMemoryMutex);
+    return peakTargetMemoryBytes;
 }
 Renderer RenderDevice::createRenderer(const std::string& targetName) {
     if(!active())throw std::runtime_error("cannot create a renderer on a shut down device");
@@ -122,6 +218,7 @@ Renderer RenderDevice::createRenderer(const std::shared_ptr<RenderTarget>& found
     if(!found||!found->framebuffer)throw std::invalid_argument("renderer needs a live render target");
     Renderer renderer(found->framebuffer,diagnostics,token);
     renderer.workerCount=deviceOptions.defaultWorkerCount;
+    renderer.cpuBackendMode=deviceOptions.cpuBackendMode;
     renderer.sortOpaqueFrontToBack=deviceOptions.sortOpaqueFrontToBack;
     return renderer;
 }

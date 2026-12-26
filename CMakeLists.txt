@@ -1,20 +1,24 @@
 cmake_minimum_required(VERSION 3.20)
-project(Aether VERSION 1.2.0 LANGUAGES CXX)
+project(Aether VERSION 1.2.0 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
+find_package(Threads REQUIRED)
 
 option(AETHER_BUILD_EXAMPLES "Build the native C++ examples" ON)
 option(AETHER_BUILD_TESTS "Build the Aether test executable" OFF)
-option(AETHER_PORTABLE_RELEASE "Build Release binaries without host-specific CPU instruction flags" OFF)
+option(AETHER_PORTABLE_RELEASE "Deprecated compatibility option; Release builds now use runtime CPU dispatch" OFF)
 
 set(AETHER_SOURCES
     src/aether/engine.cpp
     src/aethergl/assets/assets.cpp
     src/aethergl/assets/resource_manager.cpp
     src/aethergl/core/debug.cpp
+    src/aethergl/cpu/cpu_backend.c
     src/aethergl/input/input.cpp
     src/aethergl/render/draw2d.cpp
+    src/aethergl/render/command_buffer.cpp
+    src/aethergl/render/compute_pipeline.cpp
     src/aethergl/render/postprocess.cpp
     src/aethergl/render/rasterizer.cpp
     src/aethergl/render/render_device.cpp
@@ -30,10 +34,12 @@ set(AETHER_SOURCES
     src/aethergl/window/window_x11.cpp
     src/aetheral/audio_backend.cpp
     src/aetheral/audio_stream.cpp
+    src/aetheral/c_api.cpp
     src/aetheral/effects.cpp
     src/aetheral/mixer.cpp
     src/aetheral/synthesis.cpp
     src/aetheral/wav.cpp
+    src/aetherfl/c_api.cpp
     src/aetherfl/physics2d.cpp
     src/aetherfl/physics3d.cpp
     src/aetherfl/sph.cpp
@@ -70,14 +76,20 @@ set(AETHER_HEADERS
     src/aethergl/render/render_graph.hpp
     src/aethergl/render/render_pipeline.hpp
     src/aethergl/render/render_queue.hpp
+    src/aethergl/render/command_buffer.hpp
+    src/aethergl/render/compute_pipeline.hpp
+    src/aethergl/render/resource_bindings.hpp
+    src/aethergl/cpu.h
     src/aethergl/scene/scene.hpp
     src/aethergl/shader/shader.hpp
     src/aethergl/ui/ui.hpp
     src/aethergl/window/window.hpp
+    src/aetherfl/c_api.h
     src/aetherfl/physics.hpp
     src/aetherfl/physics_detail.hpp
     src/aetheral/audio.hpp
     src/aetheral/audio_backend.hpp
+    src/aetheral/c_api.h
     src/aetheral/dsp_detail.hpp
 )
 
@@ -97,17 +109,40 @@ target_include_directories(aether PUBLIC
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 target_compile_features(aether PUBLIC cxx_std_20)
+target_compile_features(aether PRIVATE c_std_17)
+target_link_libraries(aether PRIVATE Threads::Threads)
+if(BUILD_SHARED_LIBS)
+    target_compile_definitions(aether PRIVATE AETHER_CPU_BUILD=1 PUBLIC AETHER_CPU_SHARED=1)
+endif()
+
+set(AETHER_CPU_AVX2_SOURCE src/aethergl/cpu/cpu_backend_avx2.c)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i.86)$" OR
+   (MSVC AND CMAKE_GENERATOR_PLATFORM MATCHES "^(Win32|x64)$"))
+  if(MSVC OR CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    target_sources(aether PRIVATE ${AETHER_CPU_AVX2_SOURCE})
+    target_compile_definitions(aether PRIVATE AETHER_CPU_AVX2_OBJECT=1)
+    if(MSVC)
+        set_source_files_properties(${AETHER_CPU_AVX2_SOURCE} PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    else()
+        set_source_files_properties(${AETHER_CPU_AVX2_SOURCE} PROPERTIES COMPILE_OPTIONS "-mavx2")
+    endif()
+  else()
+    message(STATUS "Compiler does not support the AVX2 C backend; using the scalar backend")
+  endif()
+endif()
+
+if(AETHER_PORTABLE_RELEASE)
+    message(STATUS "AETHER_PORTABLE_RELEASE is deprecated; Release builds now always use runtime CPU dispatch")
+endif()
 
 if(CMAKE_DL_LIBS)
     target_link_libraries(aether PRIVATE ${CMAKE_DL_LIBS})
 endif()
 
 if(MSVC)
-    target_compile_options(aether PRIVATE /W4 /permissive- /EHsc)
+    target_compile_options(aether PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:/W4;/permissive-;/EHsc;/FS>")
+    target_compile_options(aether PRIVATE "$<$<COMPILE_LANGUAGE:C>:/W4;/FS>")
     target_compile_options(aether PRIVATE $<$<CONFIG:Release>:/O2>)
-    if(NOT AETHER_PORTABLE_RELEASE)
-        target_compile_options(aether PRIVATE $<$<CONFIG:Release>:/arch:AVX2>)
-    endif()
     # CMake's automatic Windows symbol export scanner cannot inspect LTCG objects.
     if(NOT BUILD_SHARED_LIBS)
         set_property(TARGET aether PROPERTY INTERPROCEDURAL_OPTIMIZATION_RELEASE TRUE)
@@ -116,9 +151,6 @@ if(MSVC)
 else()
     target_compile_options(aether PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(aether PRIVATE $<$<CONFIG:Release>:-O3>)
-    if(NOT AETHER_PORTABLE_RELEASE)
-        target_compile_options(aether PRIVATE $<$<CONFIG:Release>:-march=native>)
-    endif()
     include(CheckIPOSupported)
     check_ipo_supported(RESULT AETHER_IPO_SUPPORTED OUTPUT AETHER_IPO_ERROR LANGUAGES CXX)
     if(AETHER_IPO_SUPPORTED)
@@ -210,6 +242,14 @@ if(AETHER_BUILD_EXAMPLES)
 
     add_executable(aether_3d_demo examples/aether_3d_demo.cpp)
     target_link_libraries(aether_3d_demo PRIVATE Aether::Aether)
+    set(AETHER_3D_DEMO_OUTPUT "${CMAKE_BINARY_DIR}/bin")
+    set_target_properties(aether_3d_demo PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${AETHER_3D_DEMO_OUTPUT}"
+        RUNTIME_OUTPUT_DIRECTORY_DEBUG "${AETHER_3D_DEMO_OUTPUT}"
+        RUNTIME_OUTPUT_DIRECTORY_RELEASE "${AETHER_3D_DEMO_OUTPUT}"
+        RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "${AETHER_3D_DEMO_OUTPUT}"
+        RUNTIME_OUTPUT_DIRECTORY_MINSIZEREL "${AETHER_3D_DEMO_OUTPUT}"
+    )
 
     add_executable(aether_benchmark_demo examples/aether_benchmark_demo.cpp)
     target_link_libraries(aether_benchmark_demo PRIVATE Aether::Aether)
@@ -223,6 +263,21 @@ if(AETHER_BUILD_TESTS)
     add_executable(aether_core_tests tests/core_tests.cpp)
     target_link_libraries(aether_core_tests PRIVATE Aether::Aether)
     add_test(NAME aether_core_tests COMMAND aether_core_tests)
+
+    add_executable(aether_cpu_c_tests tests/cpu_backend_c_tests.c)
+    target_link_libraries(aether_cpu_c_tests PRIVATE Aether::Aether)
+    target_compile_features(aether_cpu_c_tests PRIVATE c_std_17)
+    add_test(NAME aether_cpu_c_tests COMMAND aether_cpu_c_tests)
+
+    add_executable(aetheral_c_tests tests/aetheral_c_tests.c)
+    target_link_libraries(aetheral_c_tests PRIVATE Aether::Aether)
+    target_compile_features(aetheral_c_tests PRIVATE c_std_17)
+    add_test(NAME aetheral_c_tests COMMAND aetheral_c_tests)
+
+    add_executable(aetherfl_c_tests tests/aetherfl_c_tests.c)
+    target_link_libraries(aetherfl_c_tests PRIVATE Aether::Aether)
+    target_compile_features(aetherfl_c_tests PRIVATE c_std_17)
+    add_test(NAME aetherfl_c_tests COMMAND aetherfl_c_tests)
 endif()
 
 install(TARGETS aether
@@ -241,6 +296,18 @@ install(DIRECTORY src/
     PATTERN "audio_backend.hpp" EXCLUDE
     PATTERN "dsp_detail.hpp" EXCLUDE
     PATTERN "__pycache__" EXCLUDE
+)
+install(FILES
+    src/aethergl/cpu.h
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/aethergl
+)
+install(FILES
+    src/aetheral/c_api.h
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/aetheral
+)
+install(FILES
+    src/aetherfl/c_api.h
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/aetherfl
 )
 
 install(EXPORT AetherTargets

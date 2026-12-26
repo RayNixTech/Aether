@@ -1,72 +1,71 @@
-# Prerequisites
-*.d
-
-# Compiled Object files
-*.slo
-*.lo
-*.o
-*.obj
-
-# Precompiled Headers
-*.gch
-*.pch
-
-# Linker files
-*.ilk
-
-# Debugger Files
-*.pdb
-
-# Compiled Dynamic libraries
-*.so
-*.dylib
-*.dll
-*.so.*
-
-# Fortran module files
-*.mod
-*.smod
-
-# Compiled Static libraries
-*.lai
-*.la
-*.a
-*.lib
-
-# Executables
-*.exe
-*.out
-*.app
-
-# Build directories
-[Bb]uild/
-[Bb]uild-*/
+# CMake build trees and generated packages
+/build/
+out/
 cmake-build-*/
-
-# CMake generated files
+[Bb]uild-*/
 CMakeFiles/
 CMakeCache.txt
 cmake_install.cmake
-Makefile
 install_manifest.txt
 compile_commands.json
+Makefile
 
-# Temporary files
-*.tmp
+# Visual Studio and compiler output
+.vs/
+x64/
+Debug/
+Release/
+RelWithDebInfo/
+MinSizeRel/
+*.vcxproj.user
+*.sln
+*.suo
+*.opensdf
+*.sdf
+*.pdb
+*.ilk
+*.obj
+*.iobj
+*.pch
+*.ipdb
+*.exe
+*.dll
+*.so
+*.so.*
+*.dylib
+*.lib
+*.exp
+*.app
+
+# Other compiled output
+*.o
+*.lo
+*.slo
+*.a
+*.la
+*.lai
+*.mod
+*.smod
+*.dwo
+
+# Python and editor caches
+__pycache__/
+*.py[cod]
+.vscode/
+.idea/
+.cache/
+Testing/
+vcpkg_installed/
+
+# Local packaging and generated output
+/install/
+/dist/
+/target/
 *.log
+*.tmp
 *.bak
 *.swp
 
-# vcpkg
-vcpkg_installed/
-
-# debug information files
-*.dwo
-
-# test output & cache
-Testing/
-.cache/
-
-# Python cache
-__pycache__/
-*.py[cod]
+# Generated Visual Studio solution and per-user settings
+*.slnx
+*.user

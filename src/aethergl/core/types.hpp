@@ -30,18 +30,33 @@ enum class FramebufferMode {
 
 struct Framebuffer {
     int width=0, height=0;
+    unsigned sampleCount=1;
     std::vector<Vec4> hdrPixels;
     std::vector<Color> pixels;
     std::vector<float> depth;
-    Framebuffer(int width, int height,FramebufferMode mode=FramebufferMode::HDR);
+    std::vector<Vec4> multisampleHDRPixels;
+    std::vector<Color> multisamplePixels;
+    std::vector<float> multisampleDepth;
+    std::vector<std::uint8_t> stencil;
+    Framebuffer(int width, int height,FramebufferMode mode=FramebufferMode::HDR,unsigned samples=1);
     FramebufferMode mode() const noexcept { return storageMode; }
     bool hasHDR() const noexcept { return storageMode==FramebufferMode::HDR; }
     std::size_t memoryUsageBytes() const noexcept;
+    static std::size_t estimateMemoryUsageBytes(int width,int height,FramebufferMode mode,
+                                                unsigned samples);
     void clear(Color color={0,0,0,255}, float depthValue=1.0f);
     void clearHDR(Vec4 linearColor={0,0,0,1},float depthValue=1.0f);
     void resize(int newWidth, int newHeight);
     void validate() const;
     void setHDRPixel(int x,int y,Vec4 linearColor);
+    Vec4 sampleColorAt(std::size_t pixelIndex,unsigned sample) const;
+    void setSampleColor(std::size_t pixelIndex,unsigned sample,Vec4 linearColor);
+    float sampleDepthAt(std::size_t pixelIndex,unsigned sample) const;
+    void setSampleDepth(std::size_t pixelIndex,unsigned sample,float value);
+    std::uint8_t stencilAt(std::size_t pixelIndex,unsigned sample) const;
+    void setStencil(std::size_t pixelIndex,unsigned sample,std::uint8_t value);
+    void clearStencil(std::uint8_t value=0);
+    void resolveSamples();
     void savePPM(const std::filesystem::path& path) const;
     Color& pixel(int x, int y) {
         return pixels[static_cast<std::size_t>(y)*static_cast<std::size_t>(width)+static_cast<std::size_t>(x)];
@@ -69,6 +84,15 @@ struct Texture {
     void validate() const;
     void generateMipmaps();
     Color sample(Vec2 uv,float lod=0.0f,Vec2 uvDx={},Vec2 uvDy={}) const;
+    Color sample(Vec2 uv,float lod,Vec2 uvDx,Vec2 uvDy,const struct SamplerState& sampler) const;
+};
+
+struct SamplerState {
+    Texture::Filter filter=Texture::Filter::Trilinear;
+    Texture::AddressMode addressU=Texture::AddressMode::Repeat;
+    Texture::AddressMode addressV=Texture::AddressMode::Repeat;
+    int maxAnisotropy=4;
+    void validate() const;
 };
 
 enum class AlphaMode { Opaque, Mask, Blend };
