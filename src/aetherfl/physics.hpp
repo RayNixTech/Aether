@@ -202,7 +202,7 @@ private:
     std::vector<std::uint8_t> collisionTouched_;
     double accumulator_=0;
     bool springTopologyDirty_=true;
-    std::vector<CollisionEvent2D> previousContacts_;
+    std::vector<CollisionEvent2D> previousContacts_,contactScratch_;
     void rebuildSpringAdjacency();
     static void resolve(Body2D& a,Body2D& b);
 };
@@ -247,7 +247,7 @@ private:
     std::vector<std::uint8_t> collisionTouched_;
     double accumulator_=0;
     bool springTopologyDirty_=true;
-    std::vector<CollisionEvent3D> previousContacts_;
+    std::vector<CollisionEvent3D> previousContacts_,contactScratch_;
     void rebuildSpringAdjacency();
     static void resolve(Body3D& a,Body3D& b);
 };
@@ -265,8 +265,10 @@ public:
           pressureStiffness=20, viscosity=0.1f, particleRadius=0.04f,restitution=0.2f;
 
     SPHFluid(std::vector<Vector> positions_={},float smoothing=0.5f);
-    void reserve(std::size_t particleCount){positions.reserve(particleCount);velocities.reserve(particleCount);density.reserve(particleCount);pressure.reserve(particleCount);neighborScratch_.reserve(particleCount);accelerationScratch_.reserve(particleCount);grid_.reserve(particleCount);activeCells_.reserve(particleCount);}
+    void reserve(std::size_t particleCount){positions.reserve(particleCount);velocities.reserve(particleCount);density.reserve(particleCount);pressure.reserve(particleCount);neighborOffsets_.reserve(particleCount+1);accelerationScratch_.reserve(particleCount);grid_.reserve(particleCount);activeCells_.reserve(particleCount);}
     std::size_t addParticle(Vector position,Vector velocity={});
+    // Bulk insert: recomputes density once instead of once per particle.
+    void addParticles(const std::vector<Vector>& newPositions);
     void setBounds(Vector minimum,Vector maximum){boundsMin=minimum;boundsMax=maximum;bounded=true;}
     void step(float deltaTime,int substeps=1);
     void updateDensityPressure();
@@ -276,11 +278,10 @@ private:
     using Grid=std::unordered_map<Cell,std::vector<std::size_t>,CellHash>;
     Grid grid_;
     std::vector<Cell> activeCells_;
-    std::vector<std::size_t> neighborScratch_;
+    std::vector<std::size_t> neighborOffsets_,neighborList_;
     std::vector<Vector> accelerationScratch_;
     std::size_t gridBuildCount_=0;
     void buildGrid();
-    void neighbors(std::size_t index,std::vector<std::size_t>& output) const;
     void updateDensityPressureFromGrid();
     void collideBounds();
 };

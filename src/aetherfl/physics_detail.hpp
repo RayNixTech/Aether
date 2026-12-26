@@ -27,6 +27,13 @@ inline void validateStep(float dt,int substeps) {
     if(!std::isfinite(dt)||dt<0||substeps<1)throw std::invalid_argument("invalid world step");
 }
 
+// Safe float -> grid cell conversion: NaN/inf/huge values would otherwise be undefined behaviour.
+inline int cellCoord(float value,float cellSize) {
+    const float c=std::floor(value/cellSize);
+    if(!(c==c))return 0;
+    return static_cast<int>(std::clamp(c,-1.0e9f,1.0e9f));
+}
+
 template<std::size_t N,class Body,class Resolver>
 inline void resolvePairsSIMD(const std::vector<Body*>& bodies,
                              const std::vector<std::pair<std::size_t,std::size_t>>& pairs,

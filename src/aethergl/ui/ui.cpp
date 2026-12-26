@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
 
 namespace aethergl {
 UIContext::UIContext(Renderer& renderer_):renderer(renderer_) {
@@ -68,7 +69,7 @@ void UIContext::beginFrame(Vec2 mousePosition,bool leftMouseDown) {
     currentMouseDown=leftMouseDown;
     mousePressedThisFrame=leftMouseDown&&!previousMouseDown;
     previousMouseDown=leftMouseDown;
-    if(!leftMouseDown)draggingSlider=false;
+    if(!leftMouseDown)activeSlider=nullptr;
 }
 
 void UIContext::panel(int x,int y,int width,int height,const std::string& title) {
@@ -144,8 +145,9 @@ bool UIContext::slider(int x,int y,int width,float& value,float minimum,float ma
     const int left=x+5,right=x+width-5;
     const int trackWidth=std::max(1,right-left);
     const bool inside=currentMouse.x>=x&&currentMouse.x<x+width&&currentMouse.y>=y-5&&currentMouse.y<y+12;
-    if(mousePressedThisFrame&&inside)draggingSlider=true;
-    if(draggingSlider&&currentMouseDown) {
+    if(mousePressedThisFrame&&inside&&!activeSlider)activeSlider=&value;
+    const bool dragging=activeSlider==&value;
+    if(dragging&&currentMouseDown) {
         const float amount=aether::clamp((currentMouse.x-left)/static_cast<float>(trackWidth),0.0f,1.0f);
         value=minimum+(maximum-minimum)*amount;
     }
@@ -154,7 +156,7 @@ bool UIContext::slider(int x,int y,int width,float& value,float minimum,float ma
     const int knobX=left+static_cast<int>(std::lround(amount*trackWidth));
     renderer.rect(pixel(static_cast<float>(left)),pixel(static_cast<float>(y+4)),std::max(1,pixel(static_cast<float>(trackWidth))),std::max(1,pixel(4)),{13,18,27,255});
     renderer.rect(pixel(static_cast<float>(left)),pixel(static_cast<float>(y+4)),std::max(0,pixel(amount*trackWidth)),std::max(1,pixel(4)),{62,139,203,255});
-    renderer.circle(pixel(static_cast<float>(knobX)),pixel(static_cast<float>(y+6)),std::max(1,pixel(5)),inside||draggingSlider?Color{186,222,255,255}:Color{140,183,224,255});
+    renderer.circle(pixel(static_cast<float>(knobX)),pixel(static_cast<float>(y+6)),std::max(1,pixel(5)),dragging||(inside&&!activeSlider)?Color{186,222,255,255}:Color{140,183,224,255});
     return inside&&mousePressedThisFrame;
 }
 

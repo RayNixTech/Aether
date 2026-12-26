@@ -6,12 +6,8 @@
 #include <array>
 #include <cmath>
 #include <exception>
-#include <limits>
 #include <map>
 #include <utility>
-#if defined(__AVX2__) || defined(_M_AVX2)
-#include <immintrin.h>
-#endif
 
 namespace aethergl {
 using namespace detail;
@@ -78,39 +74,6 @@ bool topLeftEdge(const ScreenVertex& a,const ScreenVertex& b) {
     return dy>0||(dy==0&&dx<0);
 }
 
-bool avx2BlockMayCover(std::int64_t e0,std::int64_t e1,std::int64_t e2,
-                       std::int64_t step0,std::int64_t step1,std::int64_t step2,
-                       bool top0,bool top1,bool top2) {
-#if defined(__AVX2__) || defined(_M_AVX2)
-    const auto fits=[](std::int64_t start,std::int64_t step) {
-        const std::int64_t end=start+step*7;
-        return std::min(start,end)>=std::numeric_limits<std::int32_t>::min()&&
-               std::max(start,end)<=std::numeric_limits<std::int32_t>::max();
-    };
-    if(!fits(e0,step0)||!fits(e1,step1)||!fits(e2,step2))return true;
-    const auto values=[](std::int64_t start,std::int64_t step) {
-        return _mm256_setr_epi32(static_cast<int>(start),static_cast<int>(start+step),
-            static_cast<int>(start+step*2),static_cast<int>(start+step*3),
-            static_cast<int>(start+step*4),static_cast<int>(start+step*5),
-            static_cast<int>(start+step*6),static_cast<int>(start+step*7));
-    };
-    const __m256i zero=_mm256_setzero_si256();
-    const auto accepted=[&](std::int64_t start,std::int64_t step,bool top) {
-        const __m256i edgeValues=values(start,step);
-        const __m256i positive=_mm256_cmpgt_epi32(edgeValues,zero);
-        if(!top)return positive;
-        return _mm256_or_si256(positive,_mm256_cmpeq_epi32(edgeValues,zero));
-    };
-    const __m256i covered=_mm256_and_si256(_mm256_and_si256(accepted(e0,step0,top0),
-        accepted(e1,step1,top1)),accepted(e2,step2,top2));
-    return _mm256_movemask_epi8(covered)!=0;
-#else
-    (void)e0;(void)e1;(void)e2;(void)step0;(void)step1;(void)step2;
-    (void)top0;(void)top1;(void)top2;
-    return true;
-#endif
-}
-
 Vec3 multiply(Vec3 a,Vec3 b){return {a.x*b.x,a.y*b.y,a.z*b.z};}
 Vec4 textureColorToLinear(Color color,const Texture& texture) {
     if(texture.colorSpace==Texture::ColorSpace::Linear)return color.toFloat();
@@ -126,7 +89,7 @@ Vec4 textureColorToLinear(Color color,const Texture& texture) {
 }
 
 Vec3 brdf(Vec3 base,Vec3 normal,Vec3 view,Vec3 lightDirection,Vec3 radiance,
-          float roughness,float metallic,Vec3 legacySpecular) {
+          float alpha2,float geometryK,float metallic,Vec3 legacySpecular) {
     constexpr float pi=3.14159265358979323846f;
     const float nDotL=std::max(0.0f,aether::dot(normal,lightDirection));
     const float nDotV=std::max(1e-5f,aether::dot(normal,view));
@@ -134,12 +97,10 @@ Vec3 brdf(Vec3 base,Vec3 normal,Vec3 view,Vec3 lightDirection,Vec3 radiance,
     const Vec3 halfVector=aether::normalized(view+lightDirection);
     const float nDotH=std::max(0.0f,aether::dot(normal,halfVector));
     const float vDotH=std::max(0.0f,aether::dot(view,halfVector));
-    const float alpha=roughness*roughness,alpha2=alpha*alpha;
     const float denom=nDotH*nDotH*(alpha2-1.0f)+1.0f;
     const float distribution=alpha2/std::max(1e-7f,pi*denom*denom);
-    const float k=(roughness+1.0f)*(roughness+1.0f)/8.0f;
-    const float geometryV=nDotV/(nDotV*(1.0f-k)+k);
-    const float geometryL=nDotL/(nDotL*(1.0f-k)+k);
+    const float geometryV=nDotV/(nDotV*(1.0f-geometryK)+geometryK);
+    const float geometryL=nDotL/(nDotL*(1.0f-geometryK)+geometryK);
     const Vec3 f0=Vec3{0.04f,0.04f,0.04f}*(1.0f-metallic)+base*metallic+legacySpecular*(1.0f-metallic);
     const float fresnelBase=1.0f-vDotH;
     const float fresnelSquared=fresnelBase*fresnelBase;
@@ -176,14 +137,14 @@ Vec4 shade(Vec3 position, Vec3 normal, Vec4 base, Vec3 cameraPosition,
            const std::vector<PointLight>& pointLights,
            const std::vector<PreparedSpotLight>& spotLights,
            const std::vector<PreparedDirectionalLight>& directionalLights,float ambient,
-           const Material& material,Vec3 emissionMap={1,1,1}) {
+           const Material& material,float alpha2,float geometryK,Vec3 emissionMap={1,1,1}) {
     Vec3 color=Vec3{base.x,base.y,base.z}*(ambient*(1.0f-material.metallic))+
                Vec3{material.emissive.x*emissionMap.x,material.emissive.y*emissionMap.y,material.emissive.z*emissionMap.z};
     const Vec3 baseRgb{base.x,base.y,base.z};
     const Vec3 view=aether::normalized(cameraPosition-position);
     auto apply=[&](Vec3 direction,Vec3 lightColor,float intensity,float attenuation,float visibility) {
         color+=brdf(baseRgb,normal,view,direction,lightColor*(intensity*attenuation*visibility),
-                    material.roughness,material.metallic,material.specular);
+                    alpha2,geometryK,material.metallic,material.specular);
     };
     for(const PreparedDirectionalLight& light:directionalLights)
         apply(light.direction,light.color,light.intensity,1.0f,shadowVisibility(*light.source,position));
@@ -233,6 +194,34 @@ bool depthPass(float incoming,float stored,DepthCompare compare) {
         case DepthCompare::Always:return true;
     }
     return false;
+}
+
+bool stencilPass(std::uint8_t reference,std::uint8_t stored,StencilCompare compare) {
+    switch(compare) {
+        case StencilCompare::Never:return false;
+        case StencilCompare::Less:return reference<stored;
+        case StencilCompare::LessEqual:return reference<=stored;
+        case StencilCompare::Equal:return reference==stored;
+        case StencilCompare::NotEqual:return reference!=stored;
+        case StencilCompare::GreaterEqual:return reference>=stored;
+        case StencilCompare::Greater:return reference>stored;
+        case StencilCompare::Always:return true;
+    }
+    return false;
+}
+
+std::uint8_t applyStencilOp(StencilOp operation,std::uint8_t value,std::uint8_t reference) {
+    switch(operation) {
+        case StencilOp::Keep:return value;
+        case StencilOp::Zero:return 0;
+        case StencilOp::Replace:return reference;
+        case StencilOp::IncrementClamp:return value==255?255:static_cast<std::uint8_t>(value+1);
+        case StencilOp::DecrementClamp:return value==0?0:static_cast<std::uint8_t>(value-1);
+        case StencilOp::Invert:return static_cast<std::uint8_t>(~value);
+        case StencilOp::IncrementWrap:return static_cast<std::uint8_t>(value+1);
+        case StencilOp::DecrementWrap:return static_cast<std::uint8_t>(value-1);
+    }
+    return value;
 }
 
 
@@ -349,6 +338,9 @@ void Renderer::drawMeshPrepared(const Mesh& mesh,const Mat4& model,const Mat4& v
     Material active=material?*material:Material{};
     if(!material)active.ambient=ambient;
     if(!inputsValidated)active.validate();
+    const float roughnessSquared=active.roughness*active.roughness;
+    const float brdfAlpha2=roughnessSquared*roughnessSquared;
+    const float brdfGeometryK=(active.roughness+1.0f)*(active.roughness+1.0f)/8.0f;
     const bool lightingEnabled=!lights.empty()||!spotLights.empty()||!directionalLights.empty();
     const bool customFragment=shader&&static_cast<bool>(shader->fragment);
     const bool customVertex=shader&&static_cast<bool>(shader->vertex);
@@ -383,6 +375,7 @@ void Renderer::drawMeshPrepared(const Mesh& mesh,const Mat4& model,const Mat4& v
     if(preparedVertices->size()!=mesh.positions.size())throw std::invalid_argument("prepared vertex count does not match mesh");
     const auto& vertices=*preparedVertices;
     std::uint64_t culledTriangleCount=0,depthRejectedCount=0,rasterizedFragmentCount=0;
+    const bool allowAvx2=cpuBackendMode==CpuBackendMode::Automatic&&cpuBackendSupportsAvx2();
 
     auto drawTriangle=[&](ScreenVertex a,ScreenVertex b,ScreenVertex c,const Material& mat) {
         float signedArea=edge(a,b,c.x,c.y);
@@ -424,6 +417,7 @@ void Renderer::drawMeshPrepared(const Mesh& mesh,const Mat4& model,const Mat4& v
         auto fixedEdge=[](std::int64_t x,std::int64_t y,std::int64_t x0,std::int64_t y0,std::int64_t x1,std::int64_t y1) {
             return (x-x0)*(y1-y0)-(y-y0)*(x1-x0);
         };
+        const std::uint8_t maskedReference=static_cast<std::uint8_t>(pipeline.stencilReference&pipeline.stencilReadMask);
         std::int64_t rowE0=fixedEdge(firstX,firstY,bx,by,cx,cy);
         std::int64_t rowE1=fixedEdge(firstX,firstY,cx,cy,ax,ay);
         std::int64_t rowE2=fixedEdge(firstX,firstY,ax,ay,bx,by);
@@ -453,6 +447,30 @@ void Renderer::drawMeshPrepared(const Mesh& mesh,const Mat4& model,const Mat4& v
         const float baseTextureLod=lodForTexture(mat.texture.get());
         const float normalTextureLod=lodForTexture(mat.normalTexture.get());
         const float emissionTextureLod=lodForTexture(mat.emissionTexture.get());
+        const bool finiteFlatColor=std::isfinite(flatColor.x)&&std::isfinite(flatColor.y)&&
+                                   std::isfinite(flatColor.z)&&std::isfinite(flatColor.w);
+        if(flatColorFastPath&&framebuffer.sampleCount==1&&!pipeline.stencilTest&&
+           pipeline.blend==BlendMode::Opaque&&mat.alphaMode!=AlphaMode::Blend&&finiteFlatColor) {
+            const AetherCpuFlatRasterInput input{
+                framebuffer.hasHDR()?static_cast<void*>(framebuffer.hdrPixels.data()):nullptr,
+                reinterpret_cast<std::uint8_t*>(framebuffer.pixels.data()),framebuffer.depth.data(),
+                framebuffer.width,minX,maxX,minY,maxY,
+                {rowE0,rowE1,rowE2},
+                {edge0StepX,edge1StepX,edge2StepX},
+                {edge0StepY,edge1StepY,edge2StepY},
+                {edge0TopLeft?1:0,edge1TopLeft?1:0,edge2TopLeft?1:0},
+                inverseArea,{a.z,b.z,c.z},
+                {flatColor.x,flatColor.y,flatColor.z,flatColor.w},
+                mat.alphaCutoff,framebuffer.hasHDR()?1:0,
+                pipeline.depthTest?1:0,pipeline.depthWrite?1:0,
+                static_cast<int>(pipeline.depthCompare),pipeline.colorWrite?1:0,
+                mat.alphaMode==AlphaMode::Mask?1:0,allowAvx2?1:0};
+            AetherCpuRasterStats stats{};
+            aether_cpu_raster_flat_opaque(&input,&stats);
+            rasterizedFragmentCount+=stats.rasterized_fragments;
+            depthRejectedCount+=stats.depth_rejected_fragments;
+            return;
+        }
         for(int y=minY;y<=maxY;++y) {
             for(int blockX=minX;blockX<=maxX;) {
             const int blockEnd=static_cast<int>(std::min<long long>(static_cast<long long>(maxX)+1,
@@ -462,42 +480,85 @@ void Renderer::drawMeshPrepared(const Mesh& mesh,const Mat4& model,const Mat4& v
             const std::int64_t blockE0=rowE0+edge0StepX*offset;
             const std::int64_t blockE1=rowE1+edge1StepX*offset;
             const std::int64_t blockE2=rowE2+edge2StepX*offset;
-            if(blockSize==8&&!avx2BlockMayCover(blockE0,blockE1,blockE2,
-                                                edge0StepX,edge1StepX,edge2StepX,
-                                                edge0TopLeft,edge1TopLeft,edge2TopLeft)) {
+            if(framebuffer.sampleCount==1&&blockSize==8&&
+               !aether_cpu_block_may_cover(blockE0,blockE1,blockE2,
+                                           edge0StepX,edge1StepX,edge2StepX,
+                                           edge0TopLeft,edge1TopLeft,edge2TopLeft,allowAvx2)) {
                 blockX=blockEnd;
                 continue;
             }
             std::int64_t e0=blockE0,e1=blockE1,e2=blockE2;
             for(int x=blockX;x<blockEnd;++x,e0+=edge0StepX,e1+=edge1StepX,e2+=edge2StepX) {
-            if(e0<0||(e0==0&&!edge0TopLeft)||e1<0||(e1==0&&!edge1TopLeft)||e2<0||(e2==0&&!edge2TopLeft))continue;
-            const float wa=static_cast<float>(e0)*inverseArea,wb=static_cast<float>(e1)*inverseArea,wc=static_cast<float>(e2)*inverseArea;
-            const float z=wa*a.z+wb*b.z+wc*c.z;
-            if(z<0||z>1)continue;
+            std::array<bool,8> passingSamples;
+            std::array<float,8> sampleDepths;
+            unsigned passingSampleCount=0;
+            for(unsigned sample=0;sample<framebuffer.sampleCount;++sample)passingSamples[sample]=false;
+            static constexpr std::array<std::array<int,2>,8> sampleOffsets{{
+                {{128,128}},{{64,64}},{{192,192}},{{96,32}},{{224,96}},{{32,160}},{{160,224}},{{64,192}}
+            }};
             const auto index=static_cast<std::size_t>(y)*static_cast<std::size_t>(framebuffer.width)+
                              static_cast<std::size_t>(x);
-            if(pipeline.depthTest&&!depthPass(z,framebuffer.depth[index],pipeline.depthCompare)) {
-                ++depthRejectedCount;
-                continue;
-            }
-            if(flatColorFastPath) {
-                ++rasterizedFragmentCount;
-                if(mat.alphaMode==AlphaMode::Mask&&flatColor.w<mat.alphaCutoff)continue;
-                if(pipeline.colorWrite) {
-                    const Vec4 destination=loadPixel(framebuffer,index);
-                    Vec4 output=flatColor;
-                    const BlendMode blend=mat.alphaMode==AlphaMode::Blend&&pipeline.blend==BlendMode::Opaque?
-                        BlendMode::Alpha:pipeline.blend;
-                    if(blend==BlendMode::Alpha)output=alphaOver(destination,flatColor);
-                    else if(blend==BlendMode::Additive) {
-                        output={destination.x+flatColor.x*flatColor.w,
-                                destination.y+flatColor.y*flatColor.w,
-                                destination.z+flatColor.z*flatColor.w,
-                                std::max(destination.w,flatColor.w)};
+            auto applyStencil=[&](unsigned sample,StencilOp operation) {
+                const std::uint8_t oldValue=framebuffer.stencilAt(index,sample);
+                const std::uint8_t operated=applyStencilOp(operation,oldValue,pipeline.stencilReference);
+                const std::uint8_t mask=pipeline.stencilWriteMask;
+                framebuffer.setStencil(index,sample,static_cast<std::uint8_t>((oldValue&static_cast<std::uint8_t>(~mask))|
+                                                                             (operated&mask)));
+            };
+            for(unsigned sample=0;sample<framebuffer.sampleCount;++sample) {
+                const std::int64_t sampleX=static_cast<std::int64_t>(x)*subpixelScale+sampleOffsets[sample][0];
+                const std::int64_t sampleY=static_cast<std::int64_t>(y)*subpixelScale+sampleOffsets[sample][1];
+                const std::int64_t sampleE0=framebuffer.sampleCount==1?e0:fixedEdge(sampleX,sampleY,bx,by,cx,cy);
+                const std::int64_t sampleE1=framebuffer.sampleCount==1?e1:fixedEdge(sampleX,sampleY,cx,cy,ax,ay);
+                const std::int64_t sampleE2=framebuffer.sampleCount==1?e2:fixedEdge(sampleX,sampleY,ax,ay,bx,by);
+                if(sampleE0<0||(sampleE0==0&&!edge0TopLeft)||
+                   sampleE1<0||(sampleE1==0&&!edge1TopLeft)||sampleE2<0||(sampleE2==0&&!edge2TopLeft))continue;
+                const float sampleWa=static_cast<float>(sampleE0)*inverseArea;
+                const float sampleWb=static_cast<float>(sampleE1)*inverseArea;
+                const float sampleWc=static_cast<float>(sampleE2)*inverseArea;
+                const float sampleZ=sampleWa*a.z+sampleWb*b.z+sampleWc*c.z;
+                if(sampleZ<0||sampleZ>1)continue;
+                if(pipeline.stencilTest) {
+                    const std::uint8_t stored=static_cast<std::uint8_t>(framebuffer.stencilAt(index,sample)&pipeline.stencilReadMask);
+                    if(!stencilPass(maskedReference,stored,pipeline.stencilCompare)) {
+                        applyStencil(sample,pipeline.stencilFail);
+                        continue;
                     }
-                    storePixel(framebuffer,index,output);
                 }
-                if(pipeline.depthWrite)framebuffer.depth[index]=z;
+                if(pipeline.depthTest&&!depthPass(sampleZ,framebuffer.sampleDepthAt(index,sample),
+                                                   pipeline.depthCompare)) {
+                    ++depthRejectedCount;
+                    if(pipeline.stencilTest)applyStencil(sample,pipeline.depthFail);
+                    continue;
+                }
+                if(pipeline.stencilTest)applyStencil(sample,pipeline.stencilPass);
+                passingSamples[sample]=true;
+                sampleDepths[sample]=sampleZ;
+                ++passingSampleCount;
+            }
+            if(passingSampleCount==0)continue;
+            const float wa=static_cast<float>(e0)*inverseArea,wb=static_cast<float>(e1)*inverseArea,wc=static_cast<float>(e2)*inverseArea;
+            const float z=wa*a.z+wb*b.z+wc*c.z;
+            if(flatColorFastPath) {
+                rasterizedFragmentCount+=passingSampleCount;
+                if(mat.alphaMode==AlphaMode::Mask&&flatColor.w<mat.alphaCutoff)continue;
+                for(unsigned sample=0;sample<framebuffer.sampleCount;++sample)if(passingSamples[sample]) {
+                    if(pipeline.colorWrite) {
+                        const Vec4 destination=framebuffer.sampleColorAt(index,sample);
+                        Vec4 output=flatColor;
+                        const BlendMode blend=mat.alphaMode==AlphaMode::Blend&&pipeline.blend==BlendMode::Opaque?
+                            BlendMode::Alpha:pipeline.blend;
+                        if(blend==BlendMode::Alpha)output=alphaOver(destination,flatColor);
+                        else if(blend==BlendMode::Additive) {
+                            output={destination.x+flatColor.x*flatColor.w,
+                                    destination.y+flatColor.y*flatColor.w,
+                                    destination.z+flatColor.z*flatColor.w,
+                                    std::max(destination.w,flatColor.w)};
+                        }
+                        framebuffer.setSampleColor(index,sample,output);
+                    }
+                    if(pipeline.depthWrite)framebuffer.setSampleDepth(index,sample,sampleDepths[sample]);
+                }
                 continue;
             }
             const float denominator=wa*a.inverseW+wb*b.inverseW+wc*c.inverseW;
@@ -506,7 +567,7 @@ void Renderer::drawMeshPrepared(const Mesh& mesh,const Mat4& model,const Mat4& v
             const float perspectiveA=wa*a.inverseW*inverseDenominator;
             const float perspectiveB=wb*b.inverseW*inverseDenominator;
             const float perspectiveC=wc*c.inverseW*inverseDenominator;
-            ++rasterizedFragmentCount;
+            rasterizedFragmentCount+=passingSampleCount;
             auto scalar=[&](float av,float bv,float cv) {
                 return perspectiveA*av+perspectiveB*bv+perspectiveC*cv;
             };
@@ -550,19 +611,22 @@ void Renderer::drawMeshPrepared(const Mesh& mesh,const Mat4& model,const Mat4& v
                 emissionMap={emission.x,emission.y,emission.z};
             }
             Vec4 color;
+            const ShaderFragmentInput fragmentInput{worldPosition,normal,uv,baseColor,cameraPosition,z,
+                shader?shader->descriptors.get():nullptr,uvDx,uvDy};
             if(shader&&shader->fragment) {
-                color=shader->fragment({worldPosition,normal,uv,baseColor,cameraPosition,z},shader->uniforms);
+                color=shader->fragment(fragmentInput,shader->uniforms);
                 if(!std::isfinite(color.x)||!std::isfinite(color.y)||!std::isfinite(color.z)||!std::isfinite(color.w))
                     throw std::invalid_argument("shader fragment stage returned a non-finite color");
             } else if(lightingEnabled) {
                 color=shade(worldPosition,normal,baseColor,cameraPosition,lights,preparedSpotLights,
-                            preparedDirectionalLights,active.ambient,active,emissionMap);
+                            preparedDirectionalLights,active.ambient,active,brdfAlpha2,brdfGeometryK,emissionMap);
             } else {
                 color={baseColor.x*(active.ambient*(1.0f-active.metallic))+active.emissive.x*emissionMap.x,
                        baseColor.y*(active.ambient*(1.0f-active.metallic))+active.emissive.y*emissionMap.y,
                        baseColor.z*(active.ambient*(1.0f-active.metallic))+active.emissive.z*emissionMap.z,
                        aether::clamp(baseColor.w,0,1)};
             }
+            if(shader&&shader->discard&&shader->discard(color,fragmentInput,shader->uniforms))continue;
             if(fog) {
                 const float amount=aether::clamp(scalar(a.fog,b.fog,c.fog),0,1);
                 color.x=color.x*(1-amount)+fog->color.x*amount;
@@ -574,18 +638,20 @@ void Renderer::drawMeshPrepared(const Mesh& mesh,const Mat4& model,const Mat4& v
                 color.w=1.0f;
             }
             color.w=aether::clamp(color.w,0,1);
-            if(pipeline.colorWrite) {
-                const Vec4 destination=loadPixel(framebuffer,index);
-                Vec4 output=color;
-                const BlendMode blend=mat.alphaMode==AlphaMode::Blend&&pipeline.blend==BlendMode::Opaque?BlendMode::Alpha:pipeline.blend;
-                if(blend==BlendMode::Alpha)output=alphaOver(destination,color);
-                else if(blend==BlendMode::Additive) {
-                    output={destination.x+color.x*color.w,destination.y+color.y*color.w,
-                            destination.z+color.z*color.w,std::max(destination.w,color.w)};
+            for(unsigned sample=0;sample<framebuffer.sampleCount;++sample)if(passingSamples[sample]) {
+                if(pipeline.colorWrite) {
+                    const Vec4 destination=framebuffer.sampleColorAt(index,sample);
+                    Vec4 output=color;
+                    const BlendMode blend=mat.alphaMode==AlphaMode::Blend&&pipeline.blend==BlendMode::Opaque?BlendMode::Alpha:pipeline.blend;
+                    if(blend==BlendMode::Alpha)output=alphaOver(destination,color);
+                    else if(blend==BlendMode::Additive) {
+                        output={destination.x+color.x*color.w,destination.y+color.y*color.w,
+                                destination.z+color.z*color.w,std::max(destination.w,color.w)};
+                    }
+                    framebuffer.setSampleColor(index,sample,output);
                 }
-                storePixel(framebuffer,index,output);
+                if(pipeline.depthWrite)framebuffer.setSampleDepth(index,sample,sampleDepths[sample]);
             }
-            if(pipeline.depthWrite)framebuffer.depth[index]=z;
             }
             blockX=blockEnd;
             }

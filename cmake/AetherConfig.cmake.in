@@ -1,19 +1,18 @@
 @PACKAGE_INIT@
 
+include(CMakeFindDependencyMacro)
+find_dependency(Threads)
+
 if(@AETHER_CONFIG_NEEDS_ALSA@)
-    include(CMakeFindDependencyMacro)
     find_dependency(ALSA)
 endif()
 if(@AETHER_CONFIG_NEEDS_X11@)
-    include(CMakeFindDependencyMacro)
     find_dependency(X11)
 endif()
 if(@AETHER_CONFIG_NEEDS_PNG@)
-    include(CMakeFindDependencyMacro)
     find_dependency(PNG)
 endif()
 if(@AETHER_CONFIG_NEEDS_JPEG@)
-    include(CMakeFindDependencyMacro)
     find_dependency(JPEG)
 endif()
 

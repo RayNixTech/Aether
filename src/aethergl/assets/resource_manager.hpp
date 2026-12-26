@@ -11,6 +11,9 @@
 namespace aethergl {
 
 struct ResourceCounts { std::size_t textures=0,meshes=0,materials=0; };
+struct ResourceMemoryUsage {
+    std::size_t textures=0,meshes=0,materials=0,total=0;
+};
 
 class ResourceManager {
 public:
@@ -29,11 +32,22 @@ public:
     bool erase(const std::string& key);
     void clear();
     ResourceCounts counts() const;
+    ResourceMemoryUsage memoryUsage() const;
+    std::size_t memoryBudgetBytes() const;
+    void setMemoryBudgetBytes(std::size_t bytes);
+    ResourceCounts evictUnused();
 
 private:
+    enum class ResourceType { Texture, Mesh, Material };
     static std::string pathKey(const std::filesystem::path& path);
+    ResourceMemoryUsage memoryUsageLocked() const;
+    bool evictOneUnusedLocked(const std::string* exceptKey=nullptr,
+                              ResourceType exceptType=ResourceType::Texture);
+    void makeRoomLocked(std::size_t incomingBytes,const std::string* replacingKey=nullptr,
+                        ResourceType replacingType=ResourceType::Texture);
     std::shared_ptr<RenderDebug> diagnostics;
     mutable std::mutex mutex;
+    std::size_t maxMemoryBytes=0;
     std::unordered_map<std::string,std::shared_ptr<Texture>> textures;
     std::unordered_map<std::string,std::shared_ptr<Mesh>> meshes;
     std::unordered_map<std::string,std::shared_ptr<Material>> materials;

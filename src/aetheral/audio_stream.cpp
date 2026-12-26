@@ -97,6 +97,7 @@ struct StreamingSound::Impl {
                 if(chunkSize<16)throw std::runtime_error("invalid WAV format chunk");
                 format=u16(payload);channelCount=u16(payload+2);rate=static_cast<int>(u32(payload+4));
                 blockAlign=u16(payload+12);bits=u16(payload+14);haveFormat=true;
+                if(format==0xFFFE&&chunkSize>=40)format=u16(payload+24); // WAVE_FORMAT_EXTENSIBLE
             } else if(matches(offset,"data")) {dataOffset=payload;dataBytes=chunkSize;haveData=true;}
             const std::uint64_t next=static_cast<std::uint64_t>(payload)+chunkSize+(chunkSize&1u);
             if(next>byteCount)break;
@@ -109,6 +110,19 @@ struct StreamingSound::Impl {
         const std::size_t bytesPerSample=static_cast<std::size_t>(bits/8);
         if(blockAlign!=bytesPerSample*static_cast<std::size_t>(channelCount)||blockAlign==0||dataBytes%blockAlign)
             throw std::runtime_error("invalid streaming WAV frame layout");
+    }
+    // Format is dispatched once per block instead of once per sample.
+    void decodeBlock(std::size_t first,float* out,std::size_t count)const noexcept {
+        const std::uint8_t* p=bytes+dataOffset+first*blockAlign;
+        const std::size_t samples=count*static_cast<std::size_t>(channelCount),width=static_cast<std::size_t>(bits/8);
+        auto run=[&](auto convert){for(std::size_t i=0;i<samples;++i,p+=width)out[i]=convert(p);};
+        auto word=[](const std::uint8_t* q){return static_cast<std::uint32_t>(q[0])|(static_cast<std::uint32_t>(q[1])<<8)|
+            (static_cast<std::uint32_t>(q[2])<<16)|(static_cast<std::uint32_t>(q[3])<<24);};
+        if(format==3)run([&](const std::uint8_t* q){const float v=std::bit_cast<float>(word(q));return std::isfinite(v)?std::clamp(v,-1.0f,1.0f):0.0f;});
+        else if(bits==8)run([](const std::uint8_t* q){return (static_cast<int>(q[0])-128)/128.0f;});
+        else if(bits==16)run([](const std::uint8_t* q){return static_cast<std::int16_t>(q[0]|(q[1]<<8))/32768.0f;});
+        else if(bits==24)run([](const std::uint8_t* q){std::int32_t v=q[0]|(q[1]<<8)|(q[2]<<16);if(v&0x800000)v|=~0xffffff;return v/8388608.0f;});
+        else run([&](const std::uint8_t* q){return static_cast<std::int32_t>(word(q))/2147483648.0f;});
     }
     float read(std::size_t frame,int channel)const {
         if(frame>=dataBytes/blockAlign||channel<0||channel>=channelCount)throw std::out_of_range("streaming WAV sample index out of range");
@@ -135,6 +149,12 @@ StreamingSound::StreamingSound(const std::filesystem::path& path):impl(std::make
 int StreamingSound::sampleRate()const noexcept{return impl?impl->rate:0;}
 int StreamingSound::channels()const noexcept{return impl?impl->channelCount:0;}
 std::size_t StreamingSound::frames()const noexcept{return impl?impl->dataBytes/impl->blockAlign:0;}
+std::size_t StreamingSound::read(std::size_t first,float* destination,std::size_t count)const noexcept {
+    if(!impl||!destination||first>=frames())return 0;
+    count=std::min(count,frames()-first);
+    impl->decodeBlock(first,destination,count);
+    return count;
+}
 float StreamingSound::sample(std::size_t frame,int channel)const {
     if(!impl)throw std::logic_error("streaming sound is empty");
     return impl->read(frame,channel);

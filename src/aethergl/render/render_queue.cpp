@@ -5,7 +5,6 @@
 #include <array>
 #include <atomic>
 #include <cmath>
-#include <condition_variable>
 #include <exception>
 #include <functional>
 #include <unordered_map>
@@ -49,58 +48,15 @@ public:
         static RenderWorkerPool pool;
         return pool;
     }
-    void run(unsigned count,const std::function<void(unsigned)>& job) {
-        count=std::min(16u,std::max(1u,count));
-        std::lock_guard dispatchLock(dispatchMutex_);
-        ensureWorkers(count);
-        std::unique_lock lock(mutex_);
-        taskCount_=count;
-        completed_=0;
-        task_=&job;
-        ++generation_;
-        start_.notify_all();
-        done_.wait(lock,[this]{return completed_==taskCount_;});
-        task_=nullptr;
+    void run(unsigned count,std::function<void(unsigned)>& job) {
+        if(!aether_cpu_parallel_run(count,invokeJob,&job))
+            throw std::runtime_error("CPU job system could not start the requested workers");
     }
 private:
-    std::mutex dispatchMutex_,mutex_;
-    std::condition_variable start_,done_;
-    std::vector<std::thread> workers_;
-    const std::function<void(unsigned)>* task_=nullptr;
-    std::uint64_t generation_=0;
-    unsigned taskCount_=0,completed_=0;
-    bool stopping_=false;
-
+    static void invokeJob(unsigned worker,void* context) {
+        (*static_cast<const std::function<void(unsigned)>*>(context))(worker);
+    }
     RenderWorkerPool()=default;
-    ~RenderWorkerPool() {
-        {std::lock_guard lock(mutex_);stopping_=true;}
-        start_.notify_all();
-        for(auto& thread:workers_)if(thread.joinable())thread.join();
-    }
-    void worker(unsigned id) {
-        std::uint64_t seenGeneration=0;
-        for(;;) {
-            std::unique_lock lock(mutex_);
-            start_.wait(lock,[this,seenGeneration]{return stopping_||generation_!=seenGeneration;});
-            if(stopping_)return;
-            seenGeneration=generation_;
-            if(id>=taskCount_)continue;
-            const auto* task=task_;
-            lock.unlock();
-            (*task)(id);
-            lock.lock();
-            ++completed_;
-            if(completed_==taskCount_)done_.notify_one();
-        }
-    }
-    void ensureWorkers(unsigned count) {
-        count=std::min(16u,std::max(1u,count));
-        workers_.reserve(count);
-        while(workers_.size()<count) {
-            const unsigned id=static_cast<unsigned>(workers_.size());
-            workers_.emplace_back([this,id]{worker(id);});
-        }
-    }
 };
 
 BoundingSphere boundsOf(const Mesh& mesh) {
@@ -289,9 +245,8 @@ void RenderQueue::execute(Renderer& renderer,const Camera& camera,
     const int areaWidth=areaRight-areaLeft,areaHeight=areaBottom-areaTop;
     if(areaWidth<=0||areaHeight<=0)return;
 
-    // A couple more tiles than workers gives the persistent pool room to balance
-    // scenes where some parts of the framebuffer contain much more geometry.
-    constexpr unsigned tilesPerWorker=2;
+    const unsigned tilesPerWorker=opaque.size()+transparent.size()>=
+        static_cast<std::size_t>(requested)*8?1u:2u;
     const unsigned desiredTiles=requested*tilesPerWorker;
     const double aspect=static_cast<double>(areaWidth)/std::max(1,areaHeight);
     unsigned columns=static_cast<unsigned>(std::ceil(std::sqrt(desiredTiles*aspect)));
@@ -311,6 +266,7 @@ void RenderQueue::execute(Renderer& renderer,const Camera& camera,
             Renderer target(renderer.framebuffer,localDebug,renderer.deviceToken);
             target.pipeline=baseState;
             target.workerCount=1;
+            target.cpuBackendMode=renderer.cpuBackendMode;
             while(true) {
                 const std::size_t tile=nextTile.fetch_add(1,std::memory_order_relaxed);
                 if(tile>=tileCount)break;
@@ -337,7 +293,8 @@ void RenderQueue::execute(Renderer& renderer,const Camera& camera,
             if(!failure)failure=std::current_exception();
         }
     };
-    RenderWorkerPool::instance().run(requested,renderTiles);
+    std::function<void(unsigned)> tileJob=renderTiles;
+    RenderWorkerPool::instance().run(requested,tileJob);
     if(renderer.diagnostics) {
         std::uint64_t tileDrawCalls=0,tileSubmittedTriangles=0,tileCulledTriangles=0;
         auto& destination=renderer.diagnostics->statistics;

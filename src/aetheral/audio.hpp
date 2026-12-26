@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -57,6 +58,22 @@ AudioBuffer reverb(const AudioBuffer& input,float roomSize=0.65f,float wet=0.25f
 AudioBuffer lowPass(const AudioBuffer& input,float cutoff);
 AudioBuffer highPass(const AudioBuffer& input,float cutoff);
 
+// Second-order (12 dB/oct) filters. gainDb is used by Peak, LowShelf and HighShelf only.
+enum class FilterType {LowPass,HighPass,BandPass,Notch,Peak,LowShelf,HighShelf};
+AudioBuffer biquad(const AudioBuffer& input,FilterType type,float frequency,float q=0.7071f,float gainDb=0);
+// Stereo-linked peak compressor; a high ratio (e.g. 20) makes it act as a limiter.
+AudioBuffer compress(const AudioBuffer& input,float thresholdDb=-18,float ratio=4,
+                     float attack=0.01f,float release=0.1f,float makeupDb=0);
+// Attack/decay/release in seconds, sustain in [0, 1]. The release ends at the end of the buffer.
+AudioBuffer adsr(const AudioBuffer& input,float attack,float decay,float sustain,float release);
+// Equal-power crossfade of the end of `first` into the start of `second`.
+AudioBuffer crossfade(const AudioBuffer& first,const AudioBuffer& second,float seconds);
+// Anti-aliased (PolyBLEP) oscillators.
+AudioBuffer squareBandlimited(float frequency,float duration,int sampleRate=44100,float amplitude=0.25f);
+AudioBuffer sawtoothBandlimited(float frequency,float duration,int sampleRate=44100,float amplitude=0.25f);
+float peakLevel(const AudioBuffer& input);
+float rmsLevel(const AudioBuffer& input);
+
 struct AudioListener {
     aether::Vec3 position{}, forward{0,0,-1}, up{0,1,0}, velocity{};
 };
@@ -65,16 +82,27 @@ AudioBuffer spatialize(const AudioBuffer& input,aether::Vec3 sourcePosition,
                        float maxDistance=100,float rolloff=1);
 
 AudioBuffer loadWav(const std::filesystem::path& path);
-void saveWav(const std::filesystem::path& path,const AudioBuffer& buffer);
+enum class WavFormat {Pcm16,Pcm24,Float32};
+void saveWav(const std::filesystem::path& path,const AudioBuffer& buffer,WavFormat format=WavFormat::Pcm16);
 
+// Immutable audio data. Copies share the samples, so playing a Sound does not duplicate them.
 class Sound {
 public:
-    explicit Sound(AudioBuffer data):buffer(std::move(data)){buffer.validate();}
-    explicit Sound(const std::filesystem::path& path):buffer(loadWav(path)){}
-    const AudioBuffer& audio() const{return buffer;}
-    float duration() const{return buffer.sampleRate?static_cast<float>(buffer.frames())/buffer.sampleRate:0;}
+    explicit Sound(AudioBuffer data):shared(std::make_shared<Shared>(std::move(data))){shared->buffer->validate();}
+    explicit Sound(const std::filesystem::path& path):Sound(loadWav(path)){}
+    Sound(const Sound&)=default;            // declaring copies keeps moves from leaving
+    Sound& operator=(const Sound&)=default; // an empty Sound behind
+    const AudioBuffer& audio() const{return *shared->buffer;}
+    float duration() const{const auto& b=audio();return b.sampleRate?static_cast<float>(b.frames())/b.sampleRate:0;}
 private:
-    AudioBuffer buffer;
+    struct Shared {
+        explicit Shared(AudioBuffer data):buffer(std::make_shared<const AudioBuffer>(std::move(data))){}
+        std::shared_ptr<const AudioBuffer> buffer;
+        std::mutex mutex;
+        std::shared_ptr<const AudioBuffer> prepared; // cached mixer-rate mono/stereo copy
+    };
+    std::shared_ptr<Shared> shared;
+    friend class Mixer;
 };
 
 // Memory-mapped WAV source. Samples are decoded on demand instead of copying the whole file.
@@ -85,6 +113,8 @@ public:
     int channels()const noexcept;
     std::size_t frames()const noexcept;
     float sample(std::size_t frame,int channel=0)const;
+    // Decodes up to `count` interleaved frames starting at `first`; returns the number decoded.
+    std::size_t read(std::size_t first,float* destination,std::size_t count)const noexcept;
 private:
     struct Impl;
     std::shared_ptr<Impl> impl;
@@ -120,6 +150,12 @@ public:
     void resume();
     void stop();
     bool playing() const;
+    void setPitch(float ratio);              // playback speed, clamped to [0.125, 8]
+    void setLoop(bool loop);
+    void seek(float seconds);
+    void fadeTo(float volume,float seconds); // click-free volume ramp
+    void fadeOutAndStop(float seconds);
+    float positionSeconds() const;           // updated once per rendered block
 private:
     std::shared_ptr<State> state;
     explicit Voice(std::shared_ptr<State> value):state(std::move(value)){}
@@ -144,6 +180,9 @@ public:
     void setBusVolume(const std::string& name,float volume);
     void setMasterVolume(float volume);
     void setListener(AudioListener listener);
+    void setDistanceModel(float referenceDistance,float maxDistance,float rolloff);
+    void stopAll();
+    std::size_t activeVoices()const noexcept;
     void setOutputOptions(AudioOutputOptions options);
     const AudioOutputOptions& outputOptions()const;
     AudioBuffer render(std::size_t frames);

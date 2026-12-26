@@ -7,7 +7,8 @@ This is the source release for Aether 1.2.0 under the Mozilla Public License 2.0
 ### Highlights
 
 - Expanded the CPU software renderer with configurable render devices, render graphs, render queues, instanced submissions, scene serialization, and post-processing.
-- Added `AETHER_PORTABLE_RELEASE` for binaries that should avoid host-specific CPU instruction flags.
+- Added the C17 CPU backend with runtime AVX2 dispatch, a scalar fallback, flat-triangle rasterization, SIMD framebuffer clears, a persistent worker scheduler, and an installable C ABI.
+- Release builds use baseline instructions outside the separately compiled AVX2 backend; `AETHER_PORTABLE_RELEASE` is retained as a deprecated compatibility option.
 - Added native Linux windows and input through X11/XWayland, ALSA playback, and optional libpng/libjpeg asset decoding.
 - Expanded AetherFL with fixed-step simulation, collision broadphase, sleeping bodies, reusable buffers, object pools, joints, and 2D/3D SPH fluids.
 - Expanded AetherAL with streaming WAV voices, selectable output devices, real-time mixer controls, resampling, filters, echo, and reverb.
@@ -17,7 +18,7 @@ This is the source release for Aether 1.2.0 under the Mozilla Public License 2.0
 ### Linux requirements
 
 - Verified distribution: Ubuntu 26.04 LTS, x86-64.
-- Source build: CMake 3.20 or newer and a C++20 compiler. The verified build used GCC 15.2.
+- Source build: CMake 3.20 or newer, a C17 compiler, and a C++20 compiler. The verified build used GCC 15.2.
 - Full native integrations: ALSA, X11, libpng, and libjpeg development packages. CMake treats these integrations as optional.
 - Prebuilt Linux library runtime: glibc 2.43 or newer and a compatible `libstdc++`.
 - The prebuilt library uses baseline x86-64 instructions and does not require AVX2.
