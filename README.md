@@ -2,7 +2,7 @@
   <img src="docs/assets/AETHER.png" alt="Aether Graphics Library" width="480" />
   <h1>Aether Graphics Library</h1>
   <p>A compact C++ library for CPU-rendered graphics, physics simulation, and audio.</p>
-  <p><strong>Current version: 1.3.0 · C++20 · CMake</strong></p>
+  <p><strong>Current version: 1.2.0 · C++20 · CMake</strong></p>
 </div>
 
 ## About Aether
@@ -11,18 +11,7 @@ Aether is a modular C++ library project. Its graphics module draws into software
 
 The renderer does not require OpenGL, Vulkan, or Direct3D. Aether includes its own rasterizer, framebuffer, scene tools, and immediate-mode UI. Native window presentation uses Win32 on Windows and X11 on Linux when X11 development files are available. Audio playback uses WinMM on Windows and ALSA on Linux when ALSA development files are available. PNG and JPEG loading uses Windows Imaging Component on Windows and optional libpng/libjpeg support on Linux.
 
-## Screenshots
-
-Scenes rendered entirely on the CPU by AetherGL.
-
-<div align="center">
-  <a href="docs/assets/scene-sphere.png"><img src="docs/assets/scene-sphere.png" alt="Sphere made of thousands of small colored cubes" width="32%" /></a>
-  <a href="docs/assets/scene-wave.png"><img src="docs/assets/scene-wave.png" alt="Wave surface built from a grid of cubes" width="32%" /></a>
-  <a href="docs/assets/scene-tunnel.png"><img src="docs/assets/scene-tunnel.png" alt="Tunnel of rotating colored cubes" width="32%" /></a>
-  <p><em>Sphere · Wave · Tunnel</em></p>
-</div>
-
-## Version 1.3.0 highlights
+## Version 1.2.0 highlights
 
 - Expanded CPU software-rendering tools: configurable render devices, render graphs, render queues, instanced submissions, scene serialization, and post-processing.
 - Added C17 ABI support across the project: the software renderer exposes its CPU backend, AetherAL exposes audio buffers and synthesis, and AetherFL exposes 2D worlds and bodies. C and C++ remain source-compatible in the same library.
@@ -138,6 +127,6 @@ docs/assets/    Project logo
 
 ## Project status
 
-The CMake project version is **1.3.0**. Native window presentation targets Windows through Win32 and Linux through X11; live audio targets Windows through WinMM and Linux through ALSA when available. The project is distributed under the Mozilla Public License 2.0; see [LICENSE](LICENSE).
+The CMake project version is **1.2.0**. Native window presentation targets Windows through Win32 and Linux through X11; live audio targets Windows through WinMM and Linux through ALSA when available. The project is distributed under the Mozilla Public License 2.0; see [LICENSE](LICENSE).
 
 Source repository: [github.com/RayNixTech/Aether](https://github.com/RayNixTech/Aether).
